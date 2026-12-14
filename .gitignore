@@ -1,0 +1,7 @@
+/target/
+/backup/
+*.log
+*.asi
+*.dll
+*.pdb
+*.zip

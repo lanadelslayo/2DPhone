@@ -4,50 +4,35 @@
 //! the game's main `HWND`, so it never conflicts with Streamline/DLSS Frame
 //! Generation or VISE's own D3D12 Present hook.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, ClientToScreen,
-    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-    SelectObject,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC,
+    HGDIOBJ, SelectObject,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-use windows_sys::Win32::UI::Input::{
-    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
-    RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
-};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, GWLP_HWNDPARENT, GetClientRect,
-    GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW,
-    PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SetWindowLongPtrW, ShowWindow,
-    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_INPUT, WNDCLASSW, WS_EX_LAYERED,
+    GetForegroundWindow, GetWindowThreadProcessId, IsWindow, IsWindowVisible, MSG, PM_REMOVE,
+    PeekMessageW, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SetWindowLongPtrW,
+    ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::capture::{self, PHONE_H, PHONE_W};
 use crate::config;
-use crate::{SHOW_2D_PHONE, USER_ENABLED, log, vicehook};
+use crate::{SHOW_2D_PHONE, USER_ENABLED, log, perf, vicehook};
 
 static GAME_HWND: AtomicUsize = AtomicUsize::new(0);
 static HAS_GAME: AtomicBool = AtomicBool::new(false);
-static MOUSE_DX: AtomicI32 = AtomicI32::new(0);
-static MOUSE_DY: AtomicI32 = AtomicI32::new(0);
 
 pub fn has_game_window() -> bool {
     HAS_GAME.load(Ordering::Relaxed)
-}
-
-/// Returns accumulated raw mouse movement `(dx, dy)` since the last call.
-#[allow(dead_code)]
-pub fn take_mouse_delta() -> (i32, i32) {
-    (
-        MOUSE_DX.swap(0, Ordering::AcqRel),
-        MOUSE_DY.swap(0, Ordering::AcqRel),
-    )
 }
 
 pub fn start() {
@@ -64,35 +49,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
     const WM_CLOSE: u32 = 0x0010;
     const WM_SYSCOMMAND: u32 = 0x0112;
     const SC_CLOSE: usize = 0xF060;
-    if msg == WM_INPUT && SHOW_2D_PHONE.load(Ordering::Relaxed) {
-        let game = GAME_HWND.load(Ordering::Relaxed);
-        if game != 0 && unsafe { GetForegroundWindow() } as usize == game {
-            let mut size: u32 = std::mem::size_of::<RAWINPUT>() as u32;
-            let mut raw: RAWINPUT = unsafe { std::mem::zeroed() };
-            let got = unsafe {
-                GetRawInputData(
-                    l as HRAWINPUT,
-                    RID_INPUT,
-                    &mut raw as *mut RAWINPUT as *mut core::ffi::c_void,
-                    &mut size,
-                    std::mem::size_of::<RAWINPUTHEADER>() as u32,
-                )
-            };
-            if got != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE {
-                let mouse = unsafe { raw.data.mouse };
-                // Relative movement (MOUSE_MOVE_RELATIVE == 0)
-                if (mouse.usFlags & 1) == 0 {
-                    if mouse.lLastX != 0 {
-                        MOUSE_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
-                    }
-                    if mouse.lLastY != 0 {
-                        MOUSE_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
-                    }
-                }
-            }
-        }
-        return 0;
-    }
     if msg == WM_CLOSE || (msg == WM_SYSCOMMAND && (w & 0xfff0) == SC_CLOSE) {
         let game = GAME_HWND.load(Ordering::Relaxed);
         if game != 0 {
@@ -103,7 +59,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
 }
 
-fn find_game_rect(ours: HWND) -> Option<RECT> {
+fn enum_game_window(ours: HWND) -> Option<HWND> {
     struct Find {
         ours: HWND,
         best: Option<(i64, HWND)>,
@@ -126,7 +82,40 @@ fn find_game_rect(ours: HWND) -> Option<RECT> {
     }
     let mut f = Find { ours, best: None };
     unsafe { EnumWindows(Some(each), &mut f as *mut Find as LPARAM) };
-    let (_, hwnd) = f.best?;
+    f.best.map(|(_, h)| h)
+}
+
+/// Caches the game's main window so `EnumWindows` only runs when the cached
+/// handle goes stale (at most every 500 ms) or every 5 s as a re-check.
+struct GameCache {
+    hwnd: usize,
+    last_enum: Option<Instant>,
+}
+
+fn find_game_rect(ours: HWND, cache: &mut GameCache) -> Option<RECT> {
+    let valid = cache.hwnd != 0
+        && unsafe { IsWindow(cache.hwnd as HWND) } != 0
+        && unsafe { IsWindowVisible(cache.hwnd as HWND) } != 0;
+    let since = cache.last_enum.map(|t| t.elapsed());
+    let due = match since {
+        None => true,
+        Some(d) if !valid => d >= Duration::from_millis(500),
+        Some(d) => d >= Duration::from_secs(5),
+    };
+    if due {
+        cache.last_enum = Some(Instant::now());
+        if let Some(h) = enum_game_window(ours) {
+            cache.hwnd = h as usize;
+        } else if !valid {
+            cache.hwnd = 0;
+        }
+    } else if !valid {
+        return None;
+    }
+    if cache.hwnd == 0 {
+        return None;
+    }
+    let hwnd = cache.hwnd as HWND;
     HAS_GAME.store(true, Ordering::Relaxed);
     if GAME_HWND.swap(hwnd as usize, Ordering::Relaxed) != hwnd as usize {
         unsafe { SetWindowLongPtrW(ours, GWLP_HWNDPARENT, hwnd as isize) };
@@ -145,7 +134,8 @@ fn find_game_rect(ours: HWND) -> Option<RECT> {
     })
 }
 
-/// Precomputed smartphone chassis/bezel geometry and base BGRA pixels.
+/// Precomputed smartphone chassis/bezel geometry, base BGRA pixels, and
+/// fixed-point bilinear sample tables for fast integer compositing.
 struct PhoneFrame {
     win_w: i32,
     win_h: i32,
@@ -157,6 +147,10 @@ struct PhoneFrame {
     base: Vec<u32>,
     /// Per-pixel screen mask alpha (0..255) inside the screen rectangle.
     screen_alpha: Vec<u8>,
+    /// Precomputed X sample offsets `(x0*4, x1*4, wx_256)` for each screen column.
+    x_lut: Vec<(usize, usize, u32)>,
+    /// Precomputed Y row byte offsets `(y0*src_w*4, y1*src_w*4, wy_256)` for each screen row.
+    y_lut: Vec<(usize, usize, u32)>,
 }
 
 fn sdf_round_rect(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
@@ -262,6 +256,26 @@ fn build_frame(phone_h: i32) -> PhoneFrame {
         }
     }
 
+    let (src_w, src_h) = (PHONE_W as usize, PHONE_H as usize);
+    let x_lut: Vec<(usize, usize, u32)> = (0..scr_w as usize)
+        .map(|x| {
+            let fx = (x as f32 + 0.5) * (src_w as f32 / scr_w as f32) - 0.5;
+            let x0 = (fx.floor().max(0.0) as usize).min(src_w - 1);
+            let x1 = (x0 + 1).min(src_w - 1);
+            let wx = ((fx - x0 as f32).clamp(0.0, 1.0) * 256.0).round() as u32;
+            (x0 * 4, x1 * 4, wx.min(256))
+        })
+        .collect();
+    let y_lut: Vec<(usize, usize, u32)> = (0..scr_h as usize)
+        .map(|y| {
+            let fy = (y as f32 + 0.5) * (src_h as f32 / scr_h as f32) - 0.5;
+            let y0 = (fy.floor().max(0.0) as usize).min(src_h - 1);
+            let y1 = (y0 + 1).min(src_h - 1);
+            let wy = ((fy - y0 as f32).clamp(0.0, 1.0) * 256.0).round() as u32;
+            (y0 * src_w * 4, y1 * src_w * 4, wy.min(256))
+        })
+        .collect();
+
     PhoneFrame {
         win_w,
         win_h,
@@ -271,119 +285,203 @@ fn build_frame(phone_h: i32) -> PhoneFrame {
         scr_h,
         base,
         screen_alpha,
+        x_lut,
+        y_lut,
     }
 }
 
 fn composite(frame: &PhoneFrame, rgba: Option<&[u8]>, out: &mut Vec<u32>) {
-    out.clear();
-    out.extend_from_slice(&frame.base);
+    if out.len() != frame.base.len() {
+        out.clear();
+        out.extend_from_slice(&frame.base);
+    }
 
     let (sw, sh) = (frame.scr_w as usize, frame.scr_h as usize);
-    let src_w = PHONE_W as usize;
-    let src_h = PHONE_H as usize;
+    let win_w = frame.win_w as usize;
+    let scr_x = frame.scr_x as usize;
+    let scr_y = frame.scr_y as usize;
 
     for y in 0..sh {
-        let fy = (y as f32 + 0.5) * (src_h as f32 / sh as f32) - 0.5;
-        let y0 = (fy.floor().max(0.0) as usize).min(src_h - 1);
-        let y1 = (y0 + 1).min(src_h - 1);
-        let wy = (fy - y0 as f32).clamp(0.0, 1.0);
-        let wy0 = 1.0 - wy;
+        let (row0, row1, wy) = frame.y_lut[y];
+        let wy0 = 256 - wy;
+        let dst_row = (scr_y + y) * win_w + scr_x;
+        let mask_row = &frame.screen_alpha[y * sw..(y + 1) * sw];
+        let out_row = &mut out[dst_row..dst_row + sw];
+        let base_row = &frame.base[dst_row..dst_row + sw];
 
-        let dst_row = (frame.scr_y as usize + y) * frame.win_w as usize + frame.scr_x as usize;
-
-        for x in 0..sw {
-            let mask = frame.screen_alpha[y * sw + x];
-            if mask == 0 {
-                continue;
-            }
-            let (r, g, b) = if let Some(buf) = rgba {
-                let fx = (x as f32 + 0.5) * (src_w as f32 / sw as f32) - 0.5;
-                let x0 = (fx.floor().max(0.0) as usize).min(src_w - 1);
-                let x1 = (x0 + 1).min(src_w - 1);
-                let wx = (fx - x0 as f32).clamp(0.0, 1.0);
-                let wx0 = 1.0 - wx;
-
-                let o00 = (y0 * src_w + x0) * 4;
-                let o10 = (y0 * src_w + x1) * 4;
-                let o01 = (y1 * src_w + x0) * 4;
-                let o11 = (y1 * src_w + x1) * 4;
-
+        if let Some(buf) = rgba {
+            for x in 0..sw {
+                let mask = mask_row[x];
+                if mask == 0 {
+                    continue;
+                }
+                let (x0, x1, wx) = frame.x_lut[x];
+                let wx0 = 256 - wx;
                 let w00 = wx0 * wy0;
                 let w10 = wx * wy0;
                 let w01 = wx0 * wy;
                 let w11 = wx * wy;
 
-                let ch = |c: usize| -> u8 {
-                    (f32::from(buf[o00 + c]) * w00
-                        + f32::from(buf[o10 + c]) * w10
-                        + f32::from(buf[o01 + c]) * w01
-                        + f32::from(buf[o11 + c]) * w11)
-                        .round() as u8
-                };
-                (ch(0), ch(1), ch(2))
-            } else {
-                // Dark waiting screen until first GPU frame settles
-                (16, 20, 26)
-            };
+                let o00 = row0 + x0;
+                let o10 = row0 + x1;
+                let o01 = row1 + x0;
+                let o11 = row1 + x1;
 
-            if mask == 255 {
-                out[dst_row + x] = (0xffu32 << 24)
-                    | (u32::from(r) << 16)
-                    | (u32::from(g) << 8)
-                    | u32::from(b);
-            } else {
-                let bg = out[dst_row + x];
-                let a = u32::from(mask);
-                let ia = 255 - a;
-                let br = (bg >> 16) & 0xff;
-                let bgc = (bg >> 8) & 0xff;
-                let bb = bg & 0xff;
-                let ba = (bg >> 24) & 0xff;
-                let nr = (u32::from(r) * a + br * ia) / 255;
-                let ng = (u32::from(g) * a + bgc * ia) / 255;
-                let nb = (u32::from(b) * a + bb * ia) / 255;
-                let na = a + (ba * ia) / 255;
-                out[dst_row + x] = (na << 24) | (nr << 16) | (ng << 8) | nb;
+                let r = (u32::from(buf[o00]) * w00
+                    + u32::from(buf[o10]) * w10
+                    + u32::from(buf[o01]) * w01
+                    + u32::from(buf[o11]) * w11
+                    + 32768)
+                    >> 16;
+                let g = (u32::from(buf[o00 + 1]) * w00
+                    + u32::from(buf[o10 + 1]) * w10
+                    + u32::from(buf[o01 + 1]) * w01
+                    + u32::from(buf[o11 + 1]) * w11
+                    + 32768)
+                    >> 16;
+                let b = (u32::from(buf[o00 + 2]) * w00
+                    + u32::from(buf[o10 + 2]) * w10
+                    + u32::from(buf[o01 + 2]) * w01
+                    + u32::from(buf[o11 + 2]) * w11
+                    + 32768)
+                    >> 16;
+
+                if mask == 255 {
+                    out_row[x] = (0xffu32 << 24) | (r << 16) | (g << 8) | b;
+                } else {
+                    let bg = base_row[x];
+                    let a = u32::from(mask);
+                    let ia = 255 - a;
+                    let br = (bg >> 16) & 0xff;
+                    let bgc = (bg >> 8) & 0xff;
+                    let bb = bg & 0xff;
+                    let ba = (bg >> 24) & 0xff;
+                    let nr = (r * a + br * ia) / 255;
+                    let ng = (g * a + bgc * ia) / 255;
+                    let nb = (b * a + bb * ia) / 255;
+                    let na = a + (ba * ia) / 255;
+                    out_row[x] = (na << 24) | (nr << 16) | (ng << 8) | nb;
+                }
+            }
+        } else {
+            for x in 0..sw {
+                let mask = mask_row[x];
+                if mask == 0 {
+                    continue;
+                }
+                let (r, g, b) = (16u32, 20u32, 26u32);
+                if mask == 255 {
+                    out_row[x] = (0xffu32 << 24) | (r << 16) | (g << 8) | b;
+                } else {
+                    let bg = base_row[x];
+                    let a = u32::from(mask);
+                    let ia = 255 - a;
+                    let br = (bg >> 16) & 0xff;
+                    let bgc = (bg >> 8) & 0xff;
+                    let bb = bg & 0xff;
+                    let ba = (bg >> 24) & 0xff;
+                    let nr = (r * a + br * ia) / 255;
+                    let ng = (g * a + bgc * ia) / 255;
+                    let nb = (b * a + bb * ia) / 255;
+                    let na = a + (ba * ia) / 255;
+                    out_row[x] = (na << 24) | (nr << 16) | (ng << 8) | nb;
+                }
             }
         }
     }
 }
 
-fn present_layered(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, px: &[u32]) {
-    unsafe {
-        let screen = GetDC(std::ptr::null_mut());
-        let dc = CreateCompatibleDC(screen);
-        let mut info: BITMAPINFO = std::mem::zeroed();
-        info.bmiHeader = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            ..std::mem::zeroed()
-        };
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let dib = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-        if !dib.is_null() && !bits.is_null() {
-            std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u32, px.len());
-            let old = SelectObject(dc, dib);
-            let at = POINT { x, y };
-            let size = SIZE { cx: w, cy: h };
-            let from = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
+/// Persistent 32-bit DIB + memory DC reused by every `UpdateLayeredWindow` call.
+struct Surface {
+    dc: HDC,
+    dib: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u32,
+    w: i32,
+    h: i32,
+}
+
+impl Surface {
+    fn new(w: i32, h: i32) -> Option<Self> {
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            if dc.is_null() {
+                return None;
+            }
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
             };
-            UpdateLayeredWindow(hwnd, screen, &at, &size, dc, &from, 0, &blend, ULW_ALPHA);
-            SelectObject(dc, old);
-            DeleteObject(dib);
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let dib =
+                CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            if dib.is_null() || bits.is_null() {
+                DeleteDC(dc);
+                return None;
+            }
+            let old = SelectObject(dc, dib);
+            Some(Self { dc, dib, old, bits: bits.cast(), w, h })
         }
-        DeleteDC(dc);
-        ReleaseDC(std::ptr::null_mut(), screen);
     }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.dib);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+fn present_layered(
+    hwnd: HWND,
+    surface: &mut Option<Surface>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    px: Option<&[u32]>,
+) {
+    if surface.as_ref().is_none_or(|s| s.w != w || s.h != h) {
+        *surface = Surface::new(w, h);
+    }
+    let Some(s) = surface.as_ref() else { return };
+    unsafe {
+        // Only copy pixels when they changed; a pure move reuses the DIB as is.
+        if let Some(px) = px {
+            let n = px.len().min((w * h) as usize);
+            std::ptr::copy_nonoverlapping(px.as_ptr(), s.bits, n);
+        }
+        let at = POINT { x, y };
+        let size = SIZE { cx: w, cy: h };
+        let from = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        UpdateLayeredWindow(
+            hwnd,
+            std::ptr::null_mut(),
+            &at,
+            &size,
+            s.dc,
+            &from,
+            0,
+            &blend,
+            ULW_ALPHA,
+        );
+    }
+    perf::PRESENTS.fetch_add(1, Ordering::Relaxed);
 }
 
 fn window_thread() {
@@ -417,24 +515,20 @@ fn window_thread() {
         return;
     }
 
-    // Register Raw Mouse input (HID_USAGE_PAGE_GENERIC = 1, HID_USAGE_GENERIC_MOUSE = 2)
-    // so we can orbit the 3rd-person camera with the mouse while the phone is open.
-    let rid = RAWINPUTDEVICE {
-        usUsagePage: 0x01,
-        usUsage: 0x02,
-        dwFlags: RIDEV_INPUTSINK,
-        hwndTarget: hwnd,
-    };
-    unsafe {
-        let _ = RegisterRawInputDevices(&rid, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
-    }
-
     let mut frame: Option<PhoneFrame> = None;
     let mut pixels: Vec<u32> = Vec::new();
+    let mut capture_buf: Vec<u8> = Vec::new();
+    let mut surface: Option<Surface> = None;
+    let mut cache = GameCache { hwnd: 0, last_enum: None };
+    let mut reporter = perf::Reporter::new();
     let mut visible = false;
     let mut anim: f32 = 0.0; // 0.0 hidden, 1.0 fully shown
     let mut last_tick = Instant::now();
+    let mut cur_gen: u64 = 0;
     let mut last_gen: u64 = 0;
+    let mut last_poll = Instant::now();
+    let mut last_pos: Option<(i32, i32)> = None;
+    let mut was_eligible = false;
     let mut key_was_down = false;
 
     loop {
@@ -445,9 +539,11 @@ fn window_thread() {
                 DispatchMessageW(&msg);
             }
         }
+        let work_start = Instant::now();
 
         // Hot-reload Phone2D.ini if modified on disk (e.g. phone_scale / margins)
         let cfg = config::poll_reload();
+        reporter.tick(cfg.perf_log);
 
         // Toggle hotkey edge detection (default F6)
         if cfg.toggle_key > 0 {
@@ -471,8 +567,23 @@ fn window_thread() {
         // show the 2D phone once the real phone screen has content. Scripted story
         // phone use that never yields a frame keeps the 2D phone hidden instead of black.
         let eligible = SHOW_2D_PHONE.load(Ordering::Acquire);
-        let captured = if eligible { capture::poll_latest() } else { None };
-        let want = eligible && game_focused && capture::has_content();
+        if eligible && !was_eligible {
+            cur_gen = 0;
+            last_gen = 0;
+        }
+        was_eligible = eligible;
+        // Read back at most once per capture interval (capture_fps), and skip when alt-tabbed.
+        if eligible
+            && game_focused
+            && last_poll.elapsed() >= Duration::from_millis(capture::capture_interval_ms())
+        {
+            last_poll = Instant::now();
+            if let Some(g) = capture::poll_into(&mut capture_buf) {
+                cur_gen = g;
+            }
+        }
+        let has_content = !capture::installed() || capture::has_content();
+        let want = eligible && game_focused && has_content;
         let speed = 5.0; // ~200 ms slide animation
         let prev_anim = anim;
         if want {
@@ -487,14 +598,21 @@ fn window_thread() {
             if visible {
                 unsafe { ShowWindow(hwnd, SW_HIDE) };
                 visible = false;
+                last_pos = None;
+            }
+            if !eligible {
+                cur_gen = 0;
+                last_gen = 0;
+                surface = None;
             }
             // Still discover game window while hidden so D3D12 hook can install.
-            let _ = find_game_rect(hwnd);
-            std::thread::sleep(Duration::from_millis(25));
+            let _ = find_game_rect(hwnd, &mut cache);
+            perf::OVERLAY_NS.fetch_add(perf::ns_since(work_start), Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(if eligible { 16 } else { 33 }));
             continue;
         }
 
-        if let Some(game) = find_game_rect(hwnd) {
+        if let Some(game) = find_game_rect(hwnd, &mut cache) {
             let game_h = (game.bottom - game.top).max(360);
             let target_phone_h = ((game_h as f32) * cfg.phone_scale).round() as i32;
             let rebuild = frame
@@ -506,24 +624,29 @@ fn window_thread() {
                 last_gen = 0;
             }
 
-            let animating = (anim - prev_anim).abs() > 0.0001;
-
             if let Some(f) = frame.as_ref() {
-                if let Some((g, buf)) = captured.as_ref() {
-                    if *g != last_gen || pixels.is_empty() {
-                        composite(f, Some(buf.as_slice()), &mut pixels);
-                        last_gen = *g;
+                let mut dirty = false;
+                if cur_gen != 0 && !capture_buf.is_empty() {
+                    if cur_gen != last_gen || pixels.is_empty() {
+                        composite(f, Some(&capture_buf), &mut pixels);
+                        last_gen = cur_gen;
+                        dirty = true;
                     }
                 } else if pixels.is_empty() {
                     composite(f, None, &mut pixels);
+                    dirty = true;
                 }
-                if !visible || animating || captured.is_some() {
-                    // Ease-out cubic slide up from below the bottom-right corner
-                    let eased = 1.0 - (1.0 - anim).powi(3);
-                    let slide_offset = ((1.0 - eased) * (f.win_h as f32 + cfg.margin_bottom as f32)).round() as i32;
-                    let x = game.right - f.win_w - cfg.margin_right + 16;
-                    let y = game.bottom - f.win_h - cfg.margin_bottom + 16 + slide_offset;
-                    present_layered(hwnd, x, y, f.win_w, f.win_h, &pixels);
+                // Ease-out cubic slide up from below the bottom-right corner
+                let eased = 1.0 - (1.0 - anim).powi(3);
+                let slide_offset = ((1.0 - eased) * (f.win_h as f32 + cfg.margin_bottom as f32)).round() as i32;
+                let x = game.right - f.win_w - cfg.margin_right + 16;
+                let y = game.bottom - f.win_h - cfg.margin_bottom + 16 + slide_offset;
+                let moved = last_pos != Some((x, y));
+                let resized = surface.as_ref().is_none_or(|s| s.w != f.win_w || s.h != f.win_h);
+                if !visible || dirty || moved || resized {
+                    let px = if dirty || resized || !visible { Some(pixels.as_slice()) } else { None };
+                    present_layered(hwnd, &mut surface, x, y, f.win_w, f.win_h, px);
+                    last_pos = Some((x, y));
                     if !visible {
                         unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
                         visible = true;
@@ -532,6 +655,8 @@ fn window_thread() {
             }
         }
 
-        std::thread::sleep(Duration::from_millis(16));
+        perf::OVERLAY_NS.fetch_add(perf::ns_since(work_start), Ordering::Relaxed);
+        let animating = (anim - prev_anim).abs() > 0.0001 || (anim > 0.0 && anim < 1.0);
+        std::thread::sleep(Duration::from_millis(if animating { 16 } else { 20 }));
     }
 }

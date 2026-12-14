@@ -1,7 +1,7 @@
 //! `Phone2D.ini` configuration beside `Phone2D.asi` with live hot-reload.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -20,6 +20,8 @@ pub struct Config {
     pub margin_bottom: i32,
     pub toggle_key: i32,
     pub debug_log: bool,
+    pub capture_fps: u32,
+    pub perf_log: bool,
 }
 
 impl Default for Config {
@@ -34,6 +36,8 @@ impl Default for Config {
             margin_bottom: 36,
             toggle_key: 0x75, // VK_F6
             debug_log: false,
+            capture_fps: 30,
+            perf_log: false,
         }
     }
 }
@@ -66,11 +70,23 @@ toggle_key = 0x75
 
 ; Verbose state logging to Phone2D.log
 debug_log = false
+
+; How often the 2D phone screen refreshes while open (5 .. 60). Lower = cheaper.
+capture_fps = 30
+
+; Write a short performance summary to Phone2D.log every 10-60 s
+perf_log = false
 "#;
 
 static INI_PATH: OnceLock<PathBuf> = OnceLock::new();
 static CURRENT: OnceLock<Mutex<Config>> = OnceLock::new();
 static WATCH: OnceLock<Mutex<(Option<SystemTime>, Instant)>> = OnceLock::new();
+/// Bumped on every reload so hot paths can cache `Config` and skip the mutex.
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
 
 fn parse_bool(v: &str) -> Option<bool> {
     match v.trim().to_ascii_lowercase().as_str() {
@@ -154,6 +170,16 @@ fn parse_ini(text: &str) -> Config {
                     cfg.debug_log = b;
                 }
             }
+            "capture_fps" => {
+                if let Some(i) = parse_int(v) {
+                    cfg.capture_fps = i.clamp(5, 60) as u32;
+                }
+            }
+            "perf_log" => {
+                if let Some(b) = parse_bool(v) {
+                    cfg.perf_log = b;
+                }
+            }
             _ => {}
         }
     }
@@ -172,6 +198,7 @@ pub fn load_or_create(dir: &Path) -> Config {
     let _ = INI_PATH.set(path);
     let _ = CURRENT.set(Mutex::new(cfg.clone()));
     let _ = WATCH.set(Mutex::new((mtime, Instant::now())));
+    crate::capture::set_capture_fps(cfg.capture_fps);
     cfg
 }
 
@@ -222,6 +249,8 @@ pub fn poll_reload() -> Config {
                     USER_ENABLED.store(new_cfg.enabled, Ordering::Relaxed);
                 }
                 *cur = new_cfg.clone();
+                crate::capture::set_capture_fps(new_cfg.capture_fps);
+                GENERATION.fetch_add(1, Ordering::AcqRel);
                 log::info(&format!(
                     "config: reloaded Phone2D.ini (enabled={}, keep_3p={}, scale={:.2}, margin=({},{}), toggle_vk={:#x})",
                     new_cfg.enabled,

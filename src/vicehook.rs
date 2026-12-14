@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
-use crate::{SHOW_2D_PHONE, USER_ENABLED, capture, config, log, patch};
+use crate::{SHOW_2D_PHONE, USER_ENABLED, capture, config, log, patch, perf};
 
 // Verified GTA VI 1.0.2.1 native hashes from VISE's natives.1.0.2.1.json
 const PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
@@ -173,8 +173,11 @@ extern "C" fn script_main() {
     let mut session_handed_back = false;
     let mut patch_on_since: Option<Instant> = None;
     let mut prev_open = false;
+    let mut cfg = config::current();
+    let mut cfg_gen = config::generation();
 
     loop {
+        let tick_start = Instant::now();
         if !patch_ready && !patch_failed {
             if let Some(get_base) = api.get_game_base {
                 let base = unsafe { get_base() } as usize;
@@ -195,7 +198,11 @@ extern "C" fn script_main() {
             }
         }
 
-        let cfg = config::current();
+        let gen_now = config::generation();
+        if gen_now != cfg_gen {
+            cfg = config::current();
+            cfg_gen = gen_now;
+        }
 
         if has_ped && (has_phone_state || has_phone_active) {
             let ped = unsafe { call2(api, PLAYER_PED_ID, &[]) };
@@ -301,18 +308,19 @@ extern "C" fn script_main() {
                 prev_open = phone_open;
                 SHOW_2D_PHONE.store(show, Ordering::Release);
 
-                let cam_info = patch::debug_camera_summary();
-                if phone_open != last_phone_open
-                    || phone_state != last_state
-                    || (cfg.debug_log && cam_info != last_cam_info)
-                    || (phone_open && cam_info != last_cam_info)
-                {
-                    log::info(&format!(
-                        "state: phone_open={phone_open} (state={state_i32}, active={phone_active}) show_2d={show} was_3p={was_third_person} fp={in_fp}/{raw_fp} cell_cam={cell_cam} {cam_info}"
-                    ));
-                    last_phone_open = phone_open;
-                    last_state = phone_state;
-                    last_cam_info = cam_info;
+                // Camera diagnostics (VirtualQuery-guarded reads) only on phone state
+                // changes, or every frame when debug_log is on.
+                let state_changed = phone_open != last_phone_open || phone_state != last_state;
+                if state_changed || cfg.debug_log {
+                    let cam_info = patch::debug_camera_summary();
+                    if state_changed || cam_info != last_cam_info {
+                        log::info(&format!(
+                            "state: phone_open={phone_open} (state={state_i32}, active={phone_active}) show_2d={show} was_3p={was_third_person} fp={in_fp}/{raw_fp} cell_cam={cell_cam} {cam_info}"
+                        ));
+                        last_phone_open = phone_open;
+                        last_state = phone_state;
+                        last_cam_info = cam_info;
+                    }
                 }
             } else {
                 if prev_open || last_phone_open {
@@ -325,6 +333,8 @@ extern "C" fn script_main() {
             }
         }
 
+        perf::FIBER_TICKS.fetch_add(1, Ordering::Relaxed);
+        perf::FIBER_NS.fetch_add(perf::ns_since(tick_start), Ordering::Relaxed);
         unsafe { (api.script_wait)(0) };
     }
 }

@@ -14,6 +14,7 @@ mod config;
 mod log;
 mod overlay;
 mod patch;
+mod perf;
 mod vicehook;
 
 use std::ffi::c_void;

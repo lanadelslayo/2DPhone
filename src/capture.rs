@@ -9,7 +9,7 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
@@ -21,23 +21,57 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::core::Interface;
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
-use crate::{SHOW_2D_PHONE, log};
+use crate::{SHOW_2D_PHONE, log, perf};
 
 pub const PHONE_W: u32 = 512;
 pub const PHONE_H: u32 = 1024;
 const SLOTS: usize = 4;
-const CAPTURE_INTERVAL_MS: u64 = 16; // ~60 Hz
 const SETTLE_MS: u64 = 32; // ~2 frames for GPU to finish copy
+
+/// Minimum time between phone-screen captures (set from `capture_fps`).
+static CAPTURE_INTERVAL_MS: AtomicU64 = AtomicU64::new(33);
+static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static TABLES: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
 static ORIGINALS: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+/// Command-list vtables `execute` has already inspected (wrapped or not), so it
+/// never repeats a QueryInterface for the same list type.
+static SEEN: [AtomicUsize; 32] = [const { AtomicUsize::new(0) }; 32];
+
+pub fn set_capture_fps(fps: u32) {
+    let fps = fps.clamp(5, 60) as u64;
+    CAPTURE_INTERVAL_MS.store(1000 / fps, Ordering::Relaxed);
+}
+
+pub fn capture_interval_ms() -> u64 {
+    CAPTURE_INTERVAL_MS.load(Ordering::Relaxed)
+}
+
+pub fn installed() -> bool {
+    INSTALLED.load(Ordering::Acquire)
+}
+
+fn seen(table: usize) -> bool {
+    SEEN.iter().any(|t| t.load(Ordering::Relaxed) == table)
+}
+
+fn mark_seen(table: usize) {
+    for t in &SEEN {
+        match t.compare_exchange(0, table, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(cur) if cur == table => return,
+            Err(_) => {}
+        }
+    }
+}
 static ECL_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static LAST_RT_CAPTURE_MS: AtomicU64 = AtomicU64::new(0);
-static LAST_COPY_CAPTURE_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_CAPTURE_MS: AtomicU64 = AtomicU64::new(0);
 static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
 static CAPTURES: AtomicU64 = AtomicU64::new(0);
 static FRAME_GEN: AtomicU64 = AtomicU64::new(0);
+/// Bumped lock-free on phone open/close so the script fiber never blocks on `RING`.
+static SESSION_ID: AtomicU64 = AtomicU64::new(1);
 /// Phone-shaped texture transitions logged in the current phone session.
 static SESSION_LOGGED: AtomicU64 = AtomicU64::new(0);
 const SESSION_LOG_MAX: u64 = 10;
@@ -98,22 +132,26 @@ unsafe extern "system" fn execute(
     count: u32,
     lists: *const *mut core::ffi::c_void,
 ) {
+    perf::ECL_CALLS.fetch_add(1, Ordering::Relaxed);
     if !lists.is_null() {
         for &list in unsafe { std::slice::from_raw_parts(lists, count as usize) } {
             if list.is_null() {
                 continue;
             }
             let table = unsafe { *(list as *const usize) };
-            if original_for(table) != 0 {
+            if seen(table) {
                 continue;
             }
+            perf::ECL_QI.fetch_add(1, Ordering::Relaxed);
             let graphics = unsafe { ID3D12CommandList::from_raw_borrowed(&list) }
                 .and_then(|l| l.cast::<ID3D12GraphicsCommandList7>().ok());
             if let Some(g) = graphics {
                 let gtable = unsafe { *(g.as_raw() as *const usize) };
                 let slot = std::mem::offset_of!(ID3D12GraphicsCommandList7_Vtbl, Barrier) / 8;
                 let _ = unsafe { wrap_table(gtable, slot) };
+                mark_seen(gtable);
             }
+            mark_seen(table);
         }
     }
     let original: Ecl = unsafe { std::mem::transmute(ECL_ORIGINAL.load(Ordering::Acquire)) };
@@ -125,13 +163,13 @@ struct ReadbackSlot {
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     written_ms: u64,
     seq: u64,
+    session: u64,
     read: bool,
 }
 
 unsafe impl Send for ReadbackSlot {}
 
 static RING: Mutex<Vec<ReadbackSlot>> = Mutex::new(Vec::new());
-static LATEST: Mutex<Option<(u64, Arc<Vec<u8>>)>> = Mutex::new(None);
 
 pub fn install() -> Result<(), String> {
     unsafe {
@@ -148,13 +186,19 @@ pub fn install() -> Result<(), String> {
         let list7: ID3D12GraphicsCommandList7 = list
             .cast()
             .map_err(|e| format!("no ID3D12GraphicsCommandList7: {e}"))?;
+        // Only read the real Barrier entry point (fallback for copied vtables);
+        // the game's own list vtables are wrapped lazily from ExecuteCommandLists.
         let table = *(list7.as_raw() as *const usize);
         let slot = std::mem::offset_of!(ID3D12GraphicsCommandList7_Vtbl, Barrier) / 8;
-        if !wrap_table(table, slot) {
-            return Err("command list vtable not writable".into());
+        let real_barrier = *((table + slot * 8) as *const usize);
+        if real_barrier == 0 {
+            return Err("command list Barrier slot is empty".into());
         }
-        ORIGINAL.store(original_for(table), Ordering::Release);
+        ORIGINAL.store(real_barrier, Ordering::Release);
         let _ = list.Close();
+        drop(list7);
+        drop(list);
+        drop(allocator);
 
         let queue: ID3D12CommandQueue = device
             .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
@@ -167,9 +211,12 @@ pub fn install() -> Result<(), String> {
         let was = swap_slot(qtable + qslot * 8, execute as *const () as usize)
             .ok_or("command queue vtable not writable")?;
         ECL_ORIGINAL.store(was, Ordering::Release);
+        INSTALLED.store(true, Ordering::Release);
 
-        std::mem::forget(queue);
-        std::mem::forget(device);
+        // The queue vtable is shared with the game's queues, so our probe queue and
+        // device reference can be released (no idle extra queue left behind).
+        drop(queue);
+        drop(device);
     }
     Ok(())
 }
@@ -200,6 +247,23 @@ unsafe extern "system" fn barrier(
         f => f,
     };
     let original: Barrier = unsafe { std::mem::transmute(at) };
+    perf::BARRIER_CALLS.fetch_add(1, Ordering::Relaxed);
+
+    // Fast path: phone not on screen -> zero extra work.
+    if !SHOW_2D_PHONE.load(Ordering::Relaxed) || groups.is_null() {
+        unsafe { original(this, count, groups) };
+        return;
+    }
+
+    // Throttle before touching TLS, Instant::now(), or COM interfaces.
+    let now = now_ms();
+    let interval = CAPTURE_INTERVAL_MS.load(Ordering::Relaxed);
+    if now < LAST_CAPTURE_MS.load(Ordering::Relaxed) + interval {
+        unsafe { original(this, count, groups) };
+        return;
+    }
+
+    let t0 = Instant::now();
 
     // Identify a phone-screen texture leaving RENDER_TARGET or COPY_DEST before
     // running the original barrier, then capture *after* original() so we also
@@ -209,19 +273,20 @@ unsafe extern "system" fn barrier(
         D3D12_BARRIER_SYNC,
         D3D12_BARRIER_ACCESS,
         D3D12_BARRIER_LAYOUT,
-        bool, // is_copy_dest
     )> = None;
 
     let in_readback = IN_READBACK.with(Cell::get);
-    if !in_readback && SHOW_2D_PHONE.load(Ordering::Acquire) && !groups.is_null() {
-        let now = now_ms();
-        let allow_rt = now >= LAST_RT_CAPTURE_MS.load(Ordering::Relaxed) + CAPTURE_INTERVAL_MS;
-        let allow_copy = now >= LAST_COPY_CAPTURE_MS.load(Ordering::Relaxed) + CAPTURE_INTERVAL_MS;
-        if allow_rt || allow_copy {
+    if !in_readback {
+        let gs = unsafe { std::slice::from_raw_parts(groups, count as usize) };
+        let has_tex = gs
+            .iter()
+            .any(|g| g.Type == D3D12_BARRIER_TYPE_TEXTURE && g.NumBarriers > 0);
+        if has_tex {
+            perf::BARRIER_SCANS.fetch_add(1, Ordering::Relaxed);
             let direct = unsafe { ID3D12CommandList::from_raw_borrowed(&this) }
                 .is_some_and(|l| unsafe { l.GetType() } == D3D12_COMMAND_LIST_TYPE_DIRECT);
             if direct {
-                let gs = unsafe { std::slice::from_raw_parts(groups, count as usize) };
+                let want_log = SESSION_LOGGED.load(Ordering::Relaxed) < SESSION_LOG_MAX;
                 'outer: for g in gs
                     .iter()
                     .filter(|g| g.Type == D3D12_BARRIER_TYPE_TEXTURE && g.NumBarriers > 0)
@@ -232,27 +297,29 @@ unsafe extern "system" fn barrier(
                     }
                     let bs = unsafe { std::slice::from_raw_parts(ptr, g.NumBarriers as usize) };
                     for b in bs {
+                        let from = b.LayoutBefore;
+                        let to = b.LayoutAfter;
+                        let to_readable = to != from
+                            && to != D3D12_BARRIER_LAYOUT_UNDEFINED
+                            && to != D3D12_BARRIER_LAYOUT_RENDER_TARGET
+                            && to != D3D12_BARRIER_LAYOUT_COPY_DEST
+                            && to != D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST;
+                        let from_writable = from == D3D12_BARRIER_LAYOUT_RENDER_TARGET
+                            || from == D3D12_BARRIER_LAYOUT_COPY_DEST
+                            || from == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST
+                            || from == D3D12_BARRIER_LAYOUT_COMMON;
+                        // Filter by plain struct fields before paying for COM GetDesc().
+                        if !want_log && !(to_readable && from_writable) {
+                            continue;
+                        }
                         if let Some(tex) = b.pResource.as_ref() {
                             let desc = unsafe { tex.GetDesc() };
                             let phone = is_phone_screen(&desc);
-                            if !phone && !is_phone_shaped(&desc) {
+                            if !phone && (!want_log || !is_phone_shaped(&desc)) {
                                 continue;
                             }
-                            let from = b.LayoutBefore;
-                            let to = b.LayoutAfter;
-                            let to_readable = to != from
-                                && to != D3D12_BARRIER_LAYOUT_UNDEFINED
-                                && to != D3D12_BARRIER_LAYOUT_RENDER_TARGET
-                                && to != D3D12_BARRIER_LAYOUT_COPY_DEST
-                                && to != D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST;
-                            let is_rt = from == D3D12_BARRIER_LAYOUT_RENDER_TARGET;
-                            let is_copy = from == D3D12_BARRIER_LAYOUT_COPY_DEST
-                                || from == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST
-                                || from == D3D12_BARRIER_LAYOUT_COMMON;
-                            let will_cap = phone
-                                && to_readable
-                                && ((is_rt && allow_rt) || (is_copy && allow_copy));
-                            if SESSION_LOGGED.load(Ordering::Relaxed) < SESSION_LOG_MAX {
+                            let will_cap = phone && to_readable && from_writable;
+                            if want_log {
                                 let n = SESSION_LOGGED.fetch_add(1, Ordering::Relaxed);
                                 if n < SESSION_LOG_MAX {
                                     log::info(&format!(
@@ -267,7 +334,6 @@ unsafe extern "system" fn barrier(
                                     b.SyncAfter,
                                     b.AccessAfter,
                                     to,
-                                    is_copy,
                                 ));
                                 break 'outer;
                             }
@@ -278,20 +344,21 @@ unsafe extern "system" fn barrier(
         }
     }
 
+    let mut spent = perf::ns_since(t0);
+
     // Run original Barrier (includes PandaMart's draw if Phone2D sits on the outside).
     unsafe { original(this, count, groups) };
 
-    if let Some((tex, sync_after, access_after, layout_after, is_copy)) = captured_target {
-        let ts = now_ms();
-        if is_copy {
-            LAST_COPY_CAPTURE_MS.store(ts, Ordering::Relaxed);
-        } else {
-            LAST_RT_CAPTURE_MS.store(ts, Ordering::Relaxed);
-        }
+    if let Some((tex, sync_after, access_after, layout_after)) = captured_target {
+        let t1 = Instant::now();
+        LAST_CAPTURE_MS.store(now_ms(), Ordering::Relaxed);
         IN_READBACK.with(|c| c.set(true));
         unsafe { record_readback(this, &tex, sync_after, access_after, layout_after, original) };
         IN_READBACK.with(|c| c.set(false));
+        perf::CAPTURES.fetch_add(1, Ordering::Relaxed);
+        spent += perf::ns_since(t1);
     }
+    perf::BARRIER_NS.fetch_add(spent, Ordering::Relaxed);
 }
 
 unsafe fn record_readback(
@@ -364,6 +431,7 @@ unsafe fn record_readback(
                 footprint,
                 written_ms: 0,
                 seq: 0,
+                session: 0,
                 read: true,
             });
         }
@@ -444,20 +512,19 @@ unsafe fn record_readback(
     let seq = CAPTURES.fetch_add(1, Ordering::Relaxed) + 1;
     slot.written_ms = now_ms();
     slot.seq = seq;
+    slot.session = SESSION_ID.load(Ordering::Acquire);
     slot.read = false;
     if seq == 1 {
         log::info("capture: first 512x1024 phone screen frame captured");
     }
 }
 
-/// Drops every frame of the previous phone session so a new one never flashes stale content.
+/// Lock-free session reset: invalidates any in-flight frames from the previous
+/// phone session without blocking the game's script fiber on `RING`.
 pub fn clear_latest() {
-    *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    SESSION_ID.fetch_add(1, Ordering::AcqRel);
     HAS_CONTENT.store(false, Ordering::Release);
-    let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
-    for s in ring.iter_mut() {
-        s.read = true;
-    }
+    LAST_CAPTURE_MS.store(0, Ordering::Relaxed);
 }
 
 /// Called when the phone opens: fresh frames and fresh diagnostics for this session.
@@ -483,15 +550,22 @@ fn is_blank(rgba: &[u8], w: usize, h: usize) -> bool {
     true
 }
 
-/// Polls settled readback buffers and returns the newest 512x1024 RGBA frame.
-pub fn poll_latest() -> Option<(u64, Arc<Vec<u8>>)> {
+/// Polls settled readback buffers and copies a newer frame into `out` (reusing
+/// its allocation). Returns the new frame generation when updated.
+pub fn poll_into(out: &mut Vec<u8>) -> Option<u64> {
     let now = now_ms();
-    let newest_rgba = {
+    let session = SESSION_ID.load(Ordering::Acquire);
+    let copied = {
         let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
         let best_idx = ring
             .iter()
             .enumerate()
-            .filter(|(_, s)| !s.read && s.written_ms != 0 && now >= s.written_ms + SETTLE_MS)
+            .filter(|(_, s)| {
+                !s.read
+                    && s.session == session
+                    && s.written_ms != 0
+                    && now >= s.written_ms + SETTLE_MS
+            })
             .max_by_key(|(_, s)| s.seq)
             .map(|(i, _)| i);
 
@@ -509,18 +583,22 @@ pub fn poll_latest() -> Option<(u64, Arc<Vec<u8>>)> {
             let mut ptr = std::ptr::null_mut();
             if unsafe { s.buffer.Map(0, None, Some(&mut ptr)) }.is_ok() && !ptr.is_null() {
                 let (w, h, pitch) = (f.Width as usize, f.Height as usize, f.RowPitch as usize);
+                let row_bytes = w * 4;
+                let total = row_bytes * h;
+                if out.len() != total {
+                    out.resize(total, 0);
+                }
                 let src = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), pitch * h) };
-                let mut out = vec![0u8; w * h * 4];
-                for y in 0..h {
-                    out[y * w * 4..(y + 1) * w * 4]
-                        .copy_from_slice(&src[y * pitch..y * pitch + w * 4]);
+                if pitch == row_bytes {
+                    out.copy_from_slice(&src[..total]);
+                } else {
+                    for y in 0..h {
+                        out[y * row_bytes..(y + 1) * row_bytes]
+                            .copy_from_slice(&src[y * pitch..y * pitch + row_bytes]);
+                    }
                 }
                 unsafe { s.buffer.Unmap(0, None) };
-                if !HAS_CONTENT.load(Ordering::Relaxed) && !is_blank(&out, w, h) {
-                    HAS_CONTENT.store(true, Ordering::Release);
-                    log::info("capture: phone screen has content; showing the 2D phone");
-                }
-                Some(out)
+                Some((w, h))
             } else {
                 None
             }
@@ -529,12 +607,14 @@ pub fn poll_latest() -> Option<(u64, Arc<Vec<u8>>)> {
         }
     };
 
-    if let Some(rgba) = newest_rgba {
-        let generation = FRAME_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-        let arc = Arc::new(rgba);
-        *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some((generation, arc.clone()));
-        return Some((generation, arc));
+    let (w, h) = copied?;
+    // Ignore if the phone session rolled over while we were copying.
+    if SESSION_ID.load(Ordering::Acquire) != session {
+        return None;
     }
-
-    LATEST.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    if !HAS_CONTENT.load(Ordering::Relaxed) && !is_blank(out, w, h) {
+        HAS_CONTENT.store(true, Ordering::Release);
+        log::info("capture: phone screen has content; showing the 2D phone");
+    }
+    Some(FRAME_GEN.fetch_add(1, Ordering::AcqRel) + 1)
 }

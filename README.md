@@ -43,6 +43,8 @@ margin_right = 44           ; pixels from right edge
 margin_bottom = 36          ; pixels from bottom edge
 toggle_key = 0x75           ; virtual-key code (0x75 = F6, 0 = disabled)
 debug_log = false
+capture_fps = 30            ; 5 .. 60 (phone screen refresh rate while open)
+perf_log = false            ; periodic performance counters in Phone2D.log
 ```
 
 ## Compatibility & Troubleshooting

@@ -19,6 +19,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::core::Interface;
+use windows_sys::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
+};
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
 use crate::{SHOW_2D_PHONE, log, perf};
@@ -31,10 +34,14 @@ const SETTLE_MS: u64 = 32; // ~2 frames for GPU to finish copy
 /// Minimum time between phone-screen captures (set from `capture_fps`).
 static CAPTURE_INTERVAL_MS: AtomicU64 = AtomicU64::new(33);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+static UNLOADING: AtomicBool = AtomicBool::new(false);
+static IN_HOOK_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static TABLES: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
 static ORIGINALS: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+static BARRIER_SLOT: AtomicUsize = AtomicUsize::new(0);
+static ECL_SLOT_ADDR: AtomicUsize = AtomicUsize::new(0);
 /// Command-list vtables `execute` has already inspected (wrapped or not), so it
 /// never repeats a QueryInterface for the same list type.
 static SEEN: [AtomicUsize; 32] = [const { AtomicUsize::new(0) }; 32];
@@ -99,6 +106,35 @@ unsafe fn swap_slot(slot: usize, to: usize) -> Option<usize> {
     }
 }
 
+unsafe fn restore_slot_if(slot: usize, expected: usize, to: usize) -> bool {
+    let mut old = 0u32;
+    unsafe {
+        if VirtualProtect(slot as *const _, 8, PAGE_READWRITE, &mut old) == 0 {
+            return false;
+        }
+        let ok = AtomicUsize::from_ptr(slot as *mut usize)
+            .compare_exchange(expected, to, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        VirtualProtect(slot as *const _, 8, old, &mut old);
+        ok
+    }
+}
+
+struct HookGuard;
+impl HookGuard {
+    #[inline]
+    fn enter() -> Self {
+        IN_HOOK_COUNT.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for HookGuard {
+    #[inline]
+    fn drop(&mut self) {
+        IN_HOOK_COUNT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn original_for(table: usize) -> usize {
     for (i, t) in TABLES.iter().enumerate() {
         if t.load(Ordering::Acquire) == table {
@@ -118,6 +154,7 @@ unsafe fn wrap_table(table: usize, slot: usize) -> bool {
     let Some(was) = (unsafe { swap_slot(table + slot * 8, barrier as *const () as usize) }) else {
         return false;
     };
+    BARRIER_SLOT.store(slot, Ordering::Release);
     ORIGINALS[free].store(was, Ordering::Release);
     TABLES[free].store(table, Ordering::Release);
     log::info(&format!("capture: wrapped Barrier vtable {table:#x} (prev={was:#x})"));
@@ -132,8 +169,9 @@ unsafe extern "system" fn execute(
     count: u32,
     lists: *const *mut core::ffi::c_void,
 ) {
+    let _guard = HookGuard::enter();
     perf::ECL_CALLS.fetch_add(1, Ordering::Relaxed);
-    if !lists.is_null() {
+    if !UNLOADING.load(Ordering::Acquire) && !lists.is_null() {
         for &list in unsafe { std::slice::from_raw_parts(lists, count as usize) } {
             if list.is_null() {
                 continue;
@@ -208,8 +246,10 @@ pub fn install() -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         let qtable = *(queue.as_raw() as *const usize);
         let qslot = std::mem::offset_of!(ID3D12CommandQueue_Vtbl, ExecuteCommandLists) / 8;
-        let was = swap_slot(qtable + qslot * 8, execute as *const () as usize)
+        let qslot_addr = qtable + qslot * 8;
+        let was = swap_slot(qslot_addr, execute as *const () as usize)
             .ok_or("command queue vtable not writable")?;
+        ECL_SLOT_ADDR.store(qslot_addr, Ordering::Release);
         ECL_ORIGINAL.store(was, Ordering::Release);
         INSTALLED.store(true, Ordering::Release);
 
@@ -219,6 +259,65 @@ pub fn install() -> Result<(), String> {
         drop(device);
     }
     Ok(())
+}
+
+/// Safely tears down D3D12 vtable hooks on VISE plugin shutdown / reload.
+/// Restores any vtable slot that still points to us; if another mod (such as
+/// PandaMart) chained on top of our hook, pins our DLL in memory as a
+/// zero-overhead passthrough so unloading never jumps into unmapped code.
+pub fn uninstall() {
+    UNLOADING.store(true, Ordering::Release);
+    if !INSTALLED.swap(false, Ordering::AcqRel) {
+        return;
+    }
+
+    let mut all_restored = true;
+    let ecl_addr = ECL_SLOT_ADDR.load(Ordering::Acquire);
+    let ecl_orig = ECL_ORIGINAL.load(Ordering::Acquire);
+    if ecl_addr != 0 && ecl_orig != 0 {
+        if !unsafe { restore_slot_if(ecl_addr, execute as *const () as usize, ecl_orig) } {
+            all_restored = false;
+        }
+    }
+
+    let bslot = BARRIER_SLOT.load(Ordering::Acquire);
+    if bslot != 0 {
+        for i in 0..TABLES.len() {
+            let tbl = TABLES[i].load(Ordering::Acquire);
+            let orig = ORIGINALS[i].load(Ordering::Acquire);
+            if tbl != 0 && orig != 0 {
+                if !unsafe {
+                    restore_slot_if(tbl + bslot * 8, barrier as *const () as usize, orig)
+                } {
+                    all_restored = false;
+                }
+            }
+        }
+    }
+
+    // Drain any concurrent calls already inside our detours.
+    let start = Instant::now();
+    while IN_HOOK_COUNT.load(Ordering::Acquire) > 0 && start.elapsed().as_millis() < 50 {
+        std::thread::yield_now();
+    }
+
+    if let Ok(mut ring) = RING.lock() {
+        ring.clear();
+    }
+
+    if !all_restored || IN_HOOK_COUNT.load(Ordering::Acquire) > 0 {
+        let mut pinned = std::ptr::null_mut();
+        unsafe {
+            let _ = GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                barrier as *const () as *const u16,
+                &mut pinned,
+            );
+        }
+        log::info("capture: chained vtable hook detected on unload; pinned module as passthrough");
+    } else {
+        log::info("capture: cleanly restored all D3D12 vtable hooks");
+    }
 }
 
 fn is_phone_shaped(d: &D3D12_RESOURCE_DESC) -> bool {
@@ -241,6 +340,7 @@ unsafe extern "system" fn barrier(
     count: u32,
     groups: *const D3D12_BARRIER_GROUP,
 ) {
+    let _guard = HookGuard::enter();
     let table = unsafe { *(this as *const usize) };
     let at = match original_for(table) {
         0 => ORIGINAL.load(Ordering::Acquire),
@@ -249,8 +349,8 @@ unsafe extern "system" fn barrier(
     let original: Barrier = unsafe { std::mem::transmute(at) };
     perf::BARRIER_CALLS.fetch_add(1, Ordering::Relaxed);
 
-    // Fast path: phone not on screen -> zero extra work.
-    if !SHOW_2D_PHONE.load(Ordering::Relaxed) || groups.is_null() {
+    // Fast path: unloading or phone not on screen -> zero extra work.
+    if UNLOADING.load(Ordering::Relaxed) || !SHOW_2D_PHONE.load(Ordering::Relaxed) || groups.is_null() {
         unsafe { original(this, count, groups) };
         return;
     }

@@ -210,6 +210,61 @@ pub fn current() -> Config {
         .unwrap_or_default()
 }
 
+/// Applies an in-memory configuration update (e.g. from VISE's in-game UI tab)
+/// immediately and bumps the hot-path generation counter.
+pub fn update(new_cfg: Config) {
+    let Some(m) = CURRENT.get() else { return };
+    let mut cur = m.lock().unwrap_or_else(|e| e.into_inner());
+    if *cur != new_cfg {
+        *cur = new_cfg.clone();
+        crate::capture::set_capture_fps(new_cfg.capture_fps);
+        crate::runtime::set_toggle_key(new_cfg.toggle_key);
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Writes the current configuration back to `Phone2D.ini` and refreshes the
+/// watched file mtime so the write does not trigger a redundant hot-reload.
+pub fn save() -> Result<(), String> {
+    let path = INI_PATH.get().ok_or("config not initialized")?;
+    let cfg = current();
+    let text = format!(
+        "; Phone2D configuration — GTA V-style 2D 3rd-person phone HUD for GTA VI\n\
+         ; Changes hot-reload live in-game (no restart needed).\n\n\
+         [Phone2D]\n\
+         enabled = {}\n\
+         keep_third_person = {}\n\
+         allow_camera_app_first_person = {}\n\
+         always_show_in_first_person = {}\n\
+         phone_scale = {:.2}\n\
+         margin_right = {}\n\
+         margin_bottom = {}\n\
+         toggle_key = {:#x}\n\
+         debug_log = {}\n\
+         capture_fps = {}\n\
+         perf_log = {}\n",
+        cfg.enabled,
+        cfg.keep_third_person,
+        cfg.allow_camera_app_first_person,
+        cfg.always_show_in_first_person,
+        cfg.phone_scale,
+        cfg.margin_right,
+        cfg.margin_bottom,
+        cfg.toggle_key,
+        cfg.debug_log,
+        cfg.capture_fps,
+        cfg.perf_log,
+    );
+    std::fs::write(path, text).map_err(|e| e.to_string())?;
+    if let Some(watch) = WATCH.get() {
+        let mut guard = watch.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        guard.1 = Instant::now();
+    }
+    log::info(&format!("config: saved {}", path.display()));
+    Ok(())
+}
+
 /// Checks `Phone2D.ini` mtime at most every 500 ms and hot-reloads on change.
 pub fn poll_reload() -> Config {
     let Some(path) = INI_PATH.get() else {

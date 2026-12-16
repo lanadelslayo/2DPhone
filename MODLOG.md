@@ -27,6 +27,13 @@ GTA VI 1.0.2.1 on VODKA. A VISE plugin (`plugins\Phone2D.asi`) that keeps the ga
   - Overlay optimizations: cached game `HWND` (re-enumerates at most every 5 s or when stale), persistent DIB/DC, `UpdateLayeredWindow` only on new frame/move, reused 2 MB readback buffer (single memcpy when `pitch == width*4`), precomputed fixed-point integer bilinear composite, paused readback when alt-tabbed, removed dead `RIDEV_INPUTSINK` raw-mouse listener.
   - Added `capture_fps` (default 30, range 5–60) and `perf_log` (default `false`) in `Phone2D.ini` with live hot-reload.
   - Verified in-game telemetry before final polish: phone-closed recovered from single digits to 23.3–26.1 fps (0.000 ms/s barrier, 0.0/s QI); phone-open 20.8–22.8 fps before the second round of barrier/overlay optimizations.
+- v0.4.0 (native VISE v0.6.2+ rewrite):
+  - Rewrote as a first-class native VISE plugin (`vise_plugin_init` / `vise_plugin_shutdown`, ABI 1.2–1.7) with `.vise-hot` shadow-copy path resolution, direct `register_tick` (`game_tick = frame`), `invoke_native`, `target_image`, `register_key`, `register_hud`, and `register_ui` (zero `ViceHook.dll` dependency).
+  - Replaced the Win32 `UpdateLayeredWindow` + GDI DIB + CPU bilinear scaler + polling thread (`overlay.rs`) with pure GPU rendering inside VISE's DX12 ImGui overlay (`hud.rs` + `ViseUiDrawBridge` 512×1024 live streaming RGBA8 canvas, hardware bilinear filtering, precomputed corner alpha mask). Works in exclusive fullscreen, HDR, DLSS/FSR Frame Gen, and never floats over other windows on Alt+Tab.
+  - Added an inline **Phone2D** settings tab inside VISE's `Insert`/`F2` overlay (live toggles, scale/margin/capture_fps sliders, Save to `Phone2D.ini`, Reset Defaults).
+  - Integrated `vise_core_get_gameui_api` (`vise_gameui_api_v1`): syncs `phone_set_screen_rect` while the 2D phone is open so VISE Luau phone apps align onto the 2D phone, and shows native GTA VI HUD toasts on toggle.
+  - Hardened `capture::uninstall()` with `IN_HOOK_COUNT` drain, CAS vtable restoration, and `GET_MODULE_HANDLE_EX_FLAG_PIN` fallback when another mod (`phonemod-v5.2.1.dll`) chains on top of our `Barrier` vtable slot.
+  - Dropped GDI / USER32 / RawInput dependencies from `Cargo.toml`.
 
 ## Open questions
 - Story phone states seen so far: 15 and 4 (the player's own phone is state 9). If the story phone draws to a texture that isn't 512x1024, `capture: session barrier` lines will show it. Then the capture could mirror it.

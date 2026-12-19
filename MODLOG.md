@@ -34,6 +34,14 @@ GTA VI 1.0.2.1 on VODKA. A VISE plugin (`plugins\Phone2D.asi`) that keeps the ga
   - Integrated `vise_core_get_gameui_api` (`vise_gameui_api_v1`): syncs `phone_set_screen_rect` while the 2D phone is open so VISE Luau phone apps align onto the 2D phone, and shows native GTA VI HUD toasts on toggle.
   - Hardened `capture::uninstall()` with `IN_HOOK_COUNT` drain, CAS vtable restoration, and `GET_MODULE_HANDLE_EX_FLAG_PIN` fallback when another mod (`phonemod-v5.2.1.dll`) chains on top of our `Barrier` vtable slot.
   - Dropped GDI / USER32 / RawInput dependencies from `Cargo.toml`.
+- v0.5.0 (VISE v0.9.0 / ABI 1.10 update + reliability & hitch audit fixes):
+  - Updated native ABI bindings to VISE v0.9.0 (ABI 1.2–1.10): `hud.rs` now prefers ABI 1.10's public `vise_draw_api_v1` canvas/rect APIs with size-checked raw reads (`DrawApiPtr` / `HostPtr`) and automatic fallback to `ViseUiDrawBridge` on ABI 1.4–1.9 hosts.
+  - Eliminated 44–56 ms script-thread hitches observed in `vise.log` on phone open/close: moved `Phone2D.log` writes to an async `phone2d-log` background writer thread, moved `Phone2D.ini` mtime hot-reload polling onto `phone2d-bg`, and gated `debug_camera_summary()` (15× `VirtualQuery`) behind `debug_log = true`.
+  - Fixed D3D12 boot deadlock race & hot-reload pinning: removed the 8-second boot fallback so `capture::install()` waits until VISE's deferred DX12 overlay (`overlay_defer_until_ready`) is active, sitting cleanly on top of VISE's `ExecuteCommandLists` hook.
+  - Fixed critical D3D12 vtable hook races in `capture.rs`: serialized `wrap_table` + `install`/`uninstall`, published `ECL_ORIGINAL` / `ORIGINALS[free]` *before* CAS-swapping live vtable slots (eliminating null-call CTD race), and added a self-wrap guard for heap-copied vtables (e.g. Streamline/D3D12) that could otherwise cause infinite recursion.
+  - Hardened readback ring (`SLOTS = 6`, `try_lock` in `poll_into`, D3D12 device-change reallocation, explicit empty `D3D12_RANGE` on `Unmap`).
+  - Fixed unload UAF crash: `vise_plugin_shutdown` now wakes and joins `phone2d-bg` before `capture::uninstall()` and joins `phone2d-log` last.
+  - Hardened runtime & HUD edge cases: gated 3P camera bypass on `overlay_ready() && capture::installed()` (never blinds player if overlay is disabled), guarded against lingering `IS_PED_MOBILE_PHONE_ACTIVE` after close, fixed `patch::init` pre-patched reload sync + partial-failure rollback, tracked `capture::session_id()` in `hud.rs` (fixes `F6` toggle blank-screen flash), added canvas self-heal, viewport clamping, `##Phone2D` ImGui ID scoping, and synced `F6` toggle state into `config`.
 
 ## Open questions
 - Story phone states seen so far: 15 and 4 (the player's own phone is state 9). If the story phone draws to a texture that isn't 512x1024, `capture: session barrier` lines will show it. Then the capture could mirror it.

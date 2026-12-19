@@ -1,11 +1,11 @@
 //! GPU capture of GTA VI's 512x1024 phone screen render target.
 //!
 //! Hooks `ID3D12CommandQueue::ExecuteCommandLists` and
-//! `ID3D12GraphicsCommandList7::Barrier` via vtable slot swapping.
+//! `ID3D12GraphicsCommandList7::Barrier` via race-free CAS vtable slot swapping.
 //!
-//! Captures **after** calling the original `Barrier`, so if `PandaMart.asi` is
-//! also installed, PandaMart's icon and pages are already drawn onto the phone
-//! screen texture before we copy it out!
+//! Captures **after** calling the original `Barrier`, so if PandaMart (`phonemod`)
+//! is also installed, PandaMart's icon and pages are already drawn onto the phone
+//! screen texture before we copy it out — regardless of hook order.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -28,8 +28,8 @@ use crate::{SHOW_2D_PHONE, log, perf};
 
 pub const PHONE_W: u32 = 512;
 pub const PHONE_H: u32 = 1024;
-const SLOTS: usize = 4;
-const SETTLE_MS: u64 = 32; // ~2 frames for GPU to finish copy
+const SLOTS: usize = 6;
+const SETTLE_MS: u64 = 32; // ~2 frames for GPU to finish CopyTextureRegion
 
 /// Minimum time between phone-screen captures (set from `capture_fps`).
 static CAPTURE_INTERVAL_MS: AtomicU64 = AtomicU64::new(33);
@@ -37,14 +37,34 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 static UNLOADING: AtomicBool = AtomicBool::new(false);
 static IN_HOOK_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+static LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
+static WRAP_LOCK: Mutex<()> = Mutex::new(());
+
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static TABLES: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
-static ORIGINALS: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+static TABLES: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
+static ORIGINALS: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
 static BARRIER_SLOT: AtomicUsize = AtomicUsize::new(0);
 static ECL_SLOT_ADDR: AtomicUsize = AtomicUsize::new(0);
+static ECL_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 /// Command-list vtables `execute` has already inspected (wrapped or not), so it
 /// never repeats a QueryInterface for the same list type.
 static SEEN: [AtomicUsize; 32] = [const { AtomicUsize::new(0) }; 32];
+
+static LAST_CAPTURE_MS: AtomicU64 = AtomicU64::new(0);
+static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
+static CAPTURES: AtomicU64 = AtomicU64::new(0);
+static FRAME_GEN: AtomicU64 = AtomicU64::new(0);
+/// Bumped lock-free on phone open/close so the script tick never blocks on `RING`.
+static SESSION_ID: AtomicU64 = AtomicU64::new(1);
+/// Phone-shaped texture transitions logged in the current phone session.
+static SESSION_LOGGED: AtomicU64 = AtomicU64::new(0);
+const SESSION_LOG_MAX: u64 = 10;
+/// A non-blank phone screen frame has been read back in the current phone session.
+static HAS_CONTENT: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static IN_READBACK: Cell<bool> = const { Cell::new(false) };
+}
 
 pub fn set_capture_fps(fps: u32) {
     let fps = fps.clamp(5, 60) as u64;
@@ -57,6 +77,10 @@ pub fn capture_interval_ms() -> u64 {
 
 pub fn installed() -> bool {
     INSTALLED.load(Ordering::Acquire)
+}
+
+pub fn session_id() -> u64 {
+    SESSION_ID.load(Ordering::Acquire)
 }
 
 fn seen(table: usize) -> bool {
@@ -72,38 +96,41 @@ fn mark_seen(table: usize) {
         }
     }
 }
-static ECL_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static LAST_CAPTURE_MS: AtomicU64 = AtomicU64::new(0);
-static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
-static CAPTURES: AtomicU64 = AtomicU64::new(0);
-static FRAME_GEN: AtomicU64 = AtomicU64::new(0);
-/// Bumped lock-free on phone open/close so the script fiber never blocks on `RING`.
-static SESSION_ID: AtomicU64 = AtomicU64::new(1);
-/// Phone-shaped texture transitions logged in the current phone session.
-static SESSION_LOGGED: AtomicU64 = AtomicU64::new(0);
-const SESSION_LOG_MAX: u64 = 10;
-/// A non-blank phone screen frame has been read back in the current phone session.
-static HAS_CONTENT: AtomicBool = AtomicBool::new(false);
-
-thread_local! {
-    static IN_READBACK: Cell<bool> = const { Cell::new(false) };
-}
 
 fn now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
 
-unsafe fn swap_slot(slot: usize, to: usize) -> Option<usize> {
+/// Atomically installs `to` at vtable `slot`, publishing the replaced function
+/// pointer into `orig_store` *before* the CAS commits so concurrent callers
+/// never observe `0` or self-recurse on a copied vtable.
+unsafe fn install_slot_safe(
+    slot: usize,
+    to: usize,
+    orig_store: &AtomicUsize,
+) -> Result<usize, &'static str> {
     let mut old = 0u32;
-    unsafe {
-        if VirtualProtect(slot as *const _, 8, PAGE_READWRITE, &mut old) == 0 {
-            return None;
-        }
-        let was = AtomicUsize::from_ptr(slot as *mut usize).swap(to, Ordering::AcqRel);
-        VirtualProtect(slot as *const _, 8, old, &mut old);
-        Some(was)
+    if unsafe { VirtualProtect(slot as *const _, 8, PAGE_READWRITE, &mut old) } == 0 {
+        return Err("vtable slot not writable");
     }
+    let atom = unsafe { AtomicUsize::from_ptr(slot as *mut usize) };
+    let mut cur = atom.load(Ordering::Acquire);
+    let result = loop {
+        if cur == 0 {
+            break Err("vtable slot is null");
+        }
+        if cur == to {
+            break Err("already hooked");
+        }
+        orig_store.store(cur, Ordering::Release);
+        match atom.compare_exchange_weak(cur, to, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break Ok(cur),
+            Err(next) => cur = next,
+        }
+    };
+    unsafe { VirtualProtect(slot as *const _, 8, old, &mut old) };
+    result
 }
 
 unsafe fn restore_slot_if(slot: usize, expected: usize, to: usize) -> bool {
@@ -145,20 +172,54 @@ fn original_for(table: usize) -> usize {
 }
 
 unsafe fn wrap_table(table: usize, slot: usize) -> bool {
+    let _lock = WRAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if UNLOADING.load(Ordering::Acquire) {
+        return false;
+    }
     if original_for(table) != 0 {
+        return true;
+    }
+    let detour = barrier as *const () as usize;
+    let slot_addr = table + slot * 8;
+    let cur = unsafe { AtomicUsize::from_ptr(slot_addr as *mut usize).load(Ordering::Acquire) };
+    if cur == 0 {
+        return false;
+    }
+    // Heap-copied vtables (e.g. Streamline/D3D12 templates copied after we wrapped
+    // the base vtable) can already point to `barrier`: never wrap them again or
+    // `ORIGINALS[free]` would point back to `barrier` and stack-overflow.
+    if cur == detour {
+        log::info(&format!(
+            "capture: Barrier vtable {table:#x} already routes to Phone2D; skipping self-wrap"
+        ));
         return true;
     }
     let Some(free) = TABLES.iter().position(|t| t.load(Ordering::Acquire) == 0) else {
         return false;
     };
-    let Some(was) = (unsafe { swap_slot(table + slot * 8, barrier as *const () as usize) }) else {
-        return false;
-    };
+
+    // Publish table metadata *before* the CAS activates our detour so concurrent
+    // Barrier calls on other threads immediately resolve ORIGINALS[free].
     BARRIER_SLOT.store(slot, Ordering::Release);
-    ORIGINALS[free].store(was, Ordering::Release);
+    ORIGINALS[free].store(cur, Ordering::Release);
     TABLES[free].store(table, Ordering::Release);
-    log::info(&format!("capture: wrapped Barrier vtable {table:#x} (prev={was:#x})"));
-    true
+
+    match unsafe { install_slot_safe(slot_addr, detour, &ORIGINALS[free]) } {
+        Ok(was) => {
+            log::info(&format!("capture: wrapped Barrier vtable {table:#x} (prev={was:#x})"));
+            true
+        }
+        Err(reason) => {
+            TABLES[free].store(0, Ordering::Release);
+            ORIGINALS[free].store(0, Ordering::Release);
+            if reason == "already hooked" {
+                true
+            } else {
+                log::warn(&format!("capture: wrap_table({table:#x}) failed: {reason}"));
+                false
+            }
+        }
+    }
 }
 
 type Ecl = unsafe extern "system" fn(*mut core::ffi::c_void, u32, *const *mut core::ffi::c_void);
@@ -192,7 +253,11 @@ unsafe extern "system" fn execute(
             mark_seen(table);
         }
     }
-    let original: Ecl = unsafe { std::mem::transmute(ECL_ORIGINAL.load(Ordering::Acquire)) };
+    let orig_addr = ECL_ORIGINAL.load(Ordering::Acquire);
+    if orig_addr == 0 || orig_addr == execute as *const () as usize {
+        return;
+    }
+    let original: Ecl = unsafe { std::mem::transmute(orig_addr) };
     unsafe { original(this, count, lists) }
 }
 
@@ -205,11 +270,28 @@ struct ReadbackSlot {
     read: bool,
 }
 
-unsafe impl Send for ReadbackSlot {}
+struct RingState {
+    device: usize,
+    slots: Vec<ReadbackSlot>,
+}
 
-static RING: Mutex<Vec<ReadbackSlot>> = Mutex::new(Vec::new());
+unsafe impl Send for ReadbackSlot {}
+unsafe impl Send for RingState {}
+
+static RING: Mutex<RingState> = Mutex::new(RingState {
+    device: 0,
+    slots: Vec::new(),
+});
 
 pub fn install() -> Result<(), String> {
+    let _guard = LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if UNLOADING.load(Ordering::Acquire) {
+        return Err("shutting down".into());
+    }
+    if INSTALLED.load(Ordering::Acquire) {
+        return Ok(());
+    }
+
     unsafe {
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device)
@@ -224,13 +306,13 @@ pub fn install() -> Result<(), String> {
         let list7: ID3D12GraphicsCommandList7 = list
             .cast()
             .map_err(|e| format!("no ID3D12GraphicsCommandList7: {e}"))?;
-        // Only read the real Barrier entry point (fallback for copied vtables);
-        // the game's own list vtables are wrapped lazily from ExecuteCommandLists.
+        // Read the Barrier entry point as fallback for copied vtables; the game's
+        // own command-list vtables are wrapped lazily from ExecuteCommandLists.
         let table = *(list7.as_raw() as *const usize);
         let slot = std::mem::offset_of!(ID3D12GraphicsCommandList7_Vtbl, Barrier) / 8;
         let real_barrier = *((table + slot * 8) as *const usize);
-        if real_barrier == 0 {
-            return Err("command list Barrier slot is empty".into());
+        if real_barrier == 0 || real_barrier == barrier as *const () as usize {
+            return Err("command list Barrier slot is invalid".into());
         }
         ORIGINAL.store(real_barrier, Ordering::Release);
         let _ = list.Close();
@@ -247,14 +329,16 @@ pub fn install() -> Result<(), String> {
         let qtable = *(queue.as_raw() as *const usize);
         let qslot = std::mem::offset_of!(ID3D12CommandQueue_Vtbl, ExecuteCommandLists) / 8;
         let qslot_addr = qtable + qslot * 8;
-        let was = swap_slot(qslot_addr, execute as *const () as usize)
-            .ok_or("command queue vtable not writable")?;
         ECL_SLOT_ADDR.store(qslot_addr, Ordering::Release);
-        ECL_ORIGINAL.store(was, Ordering::Release);
+        let was = install_slot_safe(qslot_addr, execute as *const () as usize, &ECL_ORIGINAL)
+            .map_err(|e| format!("ExecuteCommandLists hook failed: {e}"))?;
         INSTALLED.store(true, Ordering::Release);
+        log::info(&format!(
+            "capture: hooked ExecuteCommandLists vtable {qtable:#x} (prev={was:#x})"
+        ));
 
         // The queue vtable is shared with the game's queues, so our probe queue and
-        // device reference can be released (no idle extra queue left behind).
+        // device reference can be released immediately.
         drop(queue);
         drop(device);
     }
@@ -266,6 +350,7 @@ pub fn install() -> Result<(), String> {
 /// PandaMart) chained on top of our hook, pins our DLL in memory as a
 /// zero-overhead passthrough so unloading never jumps into unmapped code.
 pub fn uninstall() {
+    let _guard = LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     UNLOADING.store(true, Ordering::Release);
     if !INSTALLED.swap(false, Ordering::AcqRel) {
         return;
@@ -282,6 +367,7 @@ pub fn uninstall() {
 
     let bslot = BARRIER_SLOT.load(Ordering::Acquire);
     if bslot != 0 {
+        let _wlock = WRAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for i in 0..TABLES.len() {
             let tbl = TABLES[i].load(Ordering::Acquire);
             let orig = ORIGINALS[i].load(Ordering::Acquire);
@@ -302,7 +388,8 @@ pub fn uninstall() {
     }
 
     if let Ok(mut ring) = RING.lock() {
-        ring.clear();
+        ring.slots.clear();
+        ring.device = 0;
     }
 
     if !all_restored || IN_HOOK_COUNT.load(Ordering::Acquire) > 0 {
@@ -342,15 +429,22 @@ unsafe extern "system" fn barrier(
 ) {
     let _guard = HookGuard::enter();
     let table = unsafe { *(this as *const usize) };
-    let at = match original_for(table) {
-        0 => ORIGINAL.load(Ordering::Acquire),
-        f => f,
-    };
+    let self_addr = barrier as *const () as usize;
+    let mut at = original_for(table);
+    if at == 0 || at == self_addr {
+        at = ORIGINAL.load(Ordering::Acquire);
+    }
+    if at == 0 || at == self_addr {
+        return;
+    }
     let original: Barrier = unsafe { std::mem::transmute(at) };
     perf::BARRIER_CALLS.fetch_add(1, Ordering::Relaxed);
 
     // Fast path: unloading or phone not on screen -> zero extra work.
-    if UNLOADING.load(Ordering::Relaxed) || !SHOW_2D_PHONE.load(Ordering::Relaxed) || groups.is_null() {
+    if UNLOADING.load(Ordering::Relaxed)
+        || !SHOW_2D_PHONE.load(Ordering::Relaxed)
+        || groups.is_null()
+    {
         unsafe { original(this, count, groups) };
         return;
     }
@@ -367,7 +461,7 @@ unsafe extern "system" fn barrier(
 
     // Identify a phone-screen texture leaving RENDER_TARGET or COPY_DEST before
     // running the original barrier, then capture *after* original() so we also
-    // see anything PandaMart drew onto the texture!
+    // see anything PandaMart drew onto the texture.
     let mut captured_target: Option<(
         ID3D12Resource,
         D3D12_BARRIER_SYNC,
@@ -472,13 +566,19 @@ unsafe fn record_readback(
     let Some(gl) = (unsafe { ID3D12GraphicsCommandList::from_raw_borrowed(&list) }) else {
         return;
     };
+    let mut device: Option<ID3D12Device> = None;
+    if unsafe { gl.GetDevice(&mut device) }.is_err() {
+        return;
+    }
+    let Some(device) = device else { return };
+    let dev_ptr = device.as_raw() as usize;
+
     let Ok(mut ring) = RING.try_lock() else { return };
-    if ring.is_empty() {
-        let mut device: Option<ID3D12Device> = None;
-        if unsafe { gl.GetDevice(&mut device) }.is_err() {
-            return;
+    if ring.slots.is_empty() || ring.device != dev_ptr {
+        if !ring.slots.is_empty() {
+            log::info("capture: D3D12 device changed; reallocating readback ring");
+            ring.slots.clear();
         }
-        let Some(device) = device else { return };
         let desc = unsafe { texture.GetDesc() };
         let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let mut total = 0u64;
@@ -523,10 +623,16 @@ unsafe fn record_readback(
             }
             .is_err()
             {
+                ring.slots.clear();
+                ring.device = 0;
                 return;
             }
-            let Some(buffer) = buffer else { return };
-            ring.push(ReadbackSlot {
+            let Some(buffer) = buffer else {
+                ring.slots.clear();
+                ring.device = 0;
+                return;
+            };
+            ring.slots.push(ReadbackSlot {
                 buffer,
                 footprint,
                 written_ms: 0,
@@ -535,14 +641,15 @@ unsafe fn record_readback(
                 read: true,
             });
         }
+        ring.device = dev_ptr;
         log::info(&format!(
             "capture: allocated {SLOTS} readback buffers ({}x{}, pitch={})",
             footprint.Footprint.Width, footprint.Footprint.Height, footprint.Footprint.RowPitch
         ));
     }
 
-    let idx = NEXT_SLOT.fetch_add(1, Ordering::Relaxed) % ring.len();
-    let slot = &mut ring[idx];
+    let idx = NEXT_SLOT.fetch_add(1, Ordering::Relaxed) % ring.slots.len();
+    let slot = &mut ring.slots[idx];
     let range = D3D12_BARRIER_SUBRESOURCE_RANGE {
         IndexOrFirstMipLevel: 0,
         NumMipLevels: 1,
@@ -620,7 +727,7 @@ unsafe fn record_readback(
 }
 
 /// Lock-free session reset: invalidates any in-flight frames from the previous
-/// phone session without blocking the game's script fiber on `RING`.
+/// phone session without blocking the game's script tick on `RING`.
 pub fn clear_latest() {
     SESSION_ID.fetch_add(1, Ordering::AcqRel);
     HAS_CONTENT.store(false, Ordering::Release);
@@ -651,13 +758,17 @@ fn is_blank(rgba: &[u8], w: usize, h: usize) -> bool {
 }
 
 /// Polls settled readback buffers and copies a newer frame into `out` (reusing
-/// its allocation). Returns the new frame generation when updated.
+/// its allocation). Non-blocking (`try_lock`) so the DX12 Present thread never
+/// stalls on readback allocation. Returns the new frame generation when updated.
 pub fn poll_into(out: &mut Vec<u8>) -> Option<u64> {
     let now = now_ms();
     let session = SESSION_ID.load(Ordering::Acquire);
     let copied = {
-        let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut ring) = RING.try_lock() else {
+            return None;
+        };
         let best_idx = ring
+            .slots
             .iter()
             .enumerate()
             .filter(|(_, s)| {
@@ -670,14 +781,14 @@ pub fn poll_into(out: &mut Vec<u8>) -> Option<u64> {
             .map(|(i, _)| i);
 
         if let Some(i) = best_idx {
-            let best_seq = ring[i].seq;
+            let best_seq = ring.slots[i].seq;
             // Mark older unread slots as skipped.
-            for (j, s) in ring.iter_mut().enumerate() {
+            for (j, s) in ring.slots.iter_mut().enumerate() {
                 if j != i && !s.read && s.seq <= best_seq {
                     s.read = true;
                 }
             }
-            let s = &mut ring[i];
+            let s = &mut ring.slots[i];
             s.read = true;
             let f = s.footprint.Footprint;
             let mut ptr = std::ptr::null_mut();
@@ -697,7 +808,8 @@ pub fn poll_into(out: &mut Vec<u8>) -> Option<u64> {
                             .copy_from_slice(&src[y * pitch..y * pitch + row_bytes]);
                     }
                 }
-                unsafe { s.buffer.Unmap(0, None) };
+                let written_none = D3D12_RANGE { Begin: 0, End: 0 };
+                unsafe { s.buffer.Unmap(0, Some(&written_none)) };
                 Some((w, h))
             } else {
                 None

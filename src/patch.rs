@@ -12,7 +12,7 @@
 
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
@@ -158,6 +158,11 @@ const SITES: [PatchSite; 4] = [
 
 static GAME_BASE: OnceLock<usize> = OnceLock::new();
 static APPLIED: AtomicBool = AtomicBool::new(false);
+static PATCH_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn is_active() -> bool {
+    APPLIED.load(Ordering::Acquire)
+}
 
 fn hex_bytes(bytes: &[u8]) -> String {
     bytes
@@ -167,8 +172,10 @@ fn hex_bytes(bytes: &[u8]) -> String {
         .join(" ")
 }
 
-/// Verifies all patch signatures against `game_base` without modifying memory.
-pub fn init(game_base: usize) -> Result<(), String> {
+/// Verifies all patch signatures against `game_base` (and optional `image_size`).
+/// Handles reloads cleanly if sites were left patched from a previous generation.
+pub fn init(game_base: usize, image_size: usize) -> Result<(), String> {
+    let _guard = PATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if GAME_BASE.get().is_some() {
         return Ok(());
     }
@@ -176,7 +183,14 @@ pub fn init(game_base: usize) -> Result<(), String> {
         return Err("game base is 0".into());
     }
 
-    for site in &SITES {
+    let mut already_patched = [false; SITES.len()];
+    for (i, site) in SITES.iter().enumerate() {
+        if image_size > 0 && site.sig_rva.saturating_add(site.sig.len()) > image_size {
+            return Err(format!(
+                "signature {} (RVA {:#x}) exceeds image size {image_size:#x}",
+                site.name, site.sig_rva
+            ));
+        }
         let mut actual = [0u8; 14];
         if !try_read_bytes(game_base + site.sig_rva, &mut actual) {
             return Err(format!(
@@ -190,7 +204,9 @@ pub fn init(game_base: usize) -> Result<(), String> {
         expected_patched[site.patch_off..site.patch_off + site.patch.len()]
             .copy_from_slice(site.patch);
 
-        if actual != site.sig && actual != expected_patched {
+        if actual == expected_patched {
+            already_patched[i] = true;
+        } else if actual != site.sig {
             return Err(format!(
                 "signature mismatch at {} (RVA {:#x}): expected [{}], got [{}]",
                 site.name,
@@ -201,9 +217,24 @@ pub fn init(game_base: usize) -> Result<(), String> {
         }
     }
 
+    let patched_count = already_patched.iter().filter(|&&b| b).count();
+    if patched_count == SITES.len() {
+        APPLIED.store(true, Ordering::Release);
+    } else if patched_count > 0 {
+        // Normalize any partial state back to vanilla bytes before enabling.
+        for (i, site) in SITES.iter().enumerate() {
+            if already_patched[i] {
+                let addr = game_base + site.sig_rva + site.patch_off;
+                let orig = &site.sig[site.patch_off..site.patch_off + site.patch.len()];
+                let _ = unsafe { write_code_atomic(addr, orig) };
+            }
+        }
+        APPLIED.store(false, Ordering::Release);
+    }
+
     let _ = GAME_BASE.set(game_base);
     log::info(&format!(
-        "patch: verified all {} GTA VI 1.0.2.1 phone-camera sites at base {game_base:#x}",
+        "patch: verified all {} GTA VI 1.0.2.1 phone-camera sites at base {game_base:#x} (pre_patched={patched_count})",
         SITES.len()
     ));
     Ok(())
@@ -256,8 +287,13 @@ unsafe fn write_code_atomic(addr: usize, bytes: &[u8]) -> Result<(), String> {
 }
 
 /// Enables or disables (restores original bytes) the 3rd-person phone camera
-/// patches. Safe to call every frame; only touches memory on state change.
+/// patches. Safe to call every frame; only acquires the lock and touches memory
+/// on state change, rolling back partial updates on error.
 pub fn set_enabled(enable: bool) {
+    if APPLIED.load(Ordering::Acquire) == enable {
+        return;
+    }
+    let _guard = PATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(&base) = GAME_BASE.get() else {
         return;
     };
@@ -265,7 +301,7 @@ pub fn set_enabled(enable: bool) {
         return;
     }
 
-    for site in &SITES {
+    for (idx, site) in SITES.iter().enumerate() {
         let addr = base + site.sig_rva + site.patch_off;
         let bytes: &[u8] = if enable {
             site.patch
@@ -273,7 +309,16 @@ pub fn set_enabled(enable: bool) {
             &site.sig[site.patch_off..site.patch_off + site.patch.len()]
         };
         if let Err(e) = unsafe { write_code_atomic(addr, bytes) } {
-            log::warn(&format!("patch: failed to update {}: {e}", site.name));
+            log::warn(&format!("patch: failed to update {}: {e}; rolling back", site.name));
+            for prev in &SITES[..idx] {
+                let paddr = base + prev.sig_rva + prev.patch_off;
+                let rollback: &[u8] = if enable {
+                    &prev.sig[prev.patch_off..prev.patch_off + prev.patch.len()]
+                } else {
+                    prev.patch
+                };
+                let _ = unsafe { write_code_atomic(paddr, rollback) };
+            }
             return;
         }
     }

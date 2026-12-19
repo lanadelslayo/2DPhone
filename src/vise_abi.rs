@@ -1,8 +1,8 @@
-//! Native C ABI bindings for VISE v0.6.2 (ABI 1.2..1.7), `ViseUiDrawBridge`,
-//! and `vise_gameui_api_v1` (prefix through `phone_set_screen_rect`).
+//! Native C ABI bindings for VISE v0.6.2..v0.9.0+ (ABI 1.2..1.10),
+//! `ViseUiDrawBridge`, and `vise_gameui_api_v1` (prefix through `phone_set_screen_rect`).
 //!
-//! Verified directly against `letilav0/VISE` tag `v0.6.2`:
-//! - `sdk/include/vise.h` (ABI 1.7)
+//! Verified directly against `letilav0/VISE` tag `v0.9.0`:
+//! - `sdk/include/vise.h` (ABI 1.10)
 //! - `core/include/vise/core_runtime.h`
 //! - `core/include/vise/dx12_imgui_overlay.hpp`
 //! - `core/include/vise/game_ui.hpp`
@@ -11,12 +11,14 @@
 
 use std::ffi::{CString, c_char, c_void};
 use std::mem::{offset_of, size_of};
+use std::ptr::addr_of;
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
 pub const VISE_ABI_MAJOR: u16 = 1;
 pub const VISE_ABI_MIN_MINOR: u16 = 2;
+pub const VISE_ABI_MAX_MINOR: u16 = 10;
 
 pub const VISE_OK: i32 = 0;
 pub const VISE_ERR_INVALID_ARG: i32 = 1;
@@ -31,6 +33,9 @@ pub const VISE_KEY_MOD_SHIFT: u32 = 1 << 0;
 pub const VISE_KEY_MOD_CTRL: u32 = 1 << 1;
 pub const VISE_KEY_MOD_ALT: u32 = 1 << 2;
 pub const VISE_KEY_MOD_REPEAT: u32 = 1 << 3;
+
+pub const VISE_GRADIENT_HORIZONTAL: i32 = 0;
+pub const VISE_GRADIENT_VERTICAL: i32 = 1;
 
 pub const VISE_GAMEUI_NOTICE_TOAST: i32 = 1;
 
@@ -78,18 +83,45 @@ impl ViseHandle {
     }
 }
 
+pub type FnDrawRect =
+    unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32);
+pub type FnDrawRectOutline =
+    unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32);
+pub type FnDrawRectGradient = unsafe extern "C" fn(
+    *mut c_void,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    i32,
+);
+pub type FnCreateCanvas = unsafe extern "C" fn(*mut c_void, u32, u32) -> u32;
+pub type FnUpdateCanvas = unsafe extern "C" fn(*mut c_void, u32, *const u8, usize, u32) -> i32;
+pub type FnDrawCanvas =
+    unsafe extern "C" fn(*mut c_void, u32, f32, f32, f32, f32, f32, f32, f32, f32) -> i32;
+pub type FnDestroyCanvas = unsafe extern "C" fn(*mut c_void, u32);
+
+/// Full ABI 1.10 `vise_draw_api_v1` layout. Older hosts (ABI 1.4..1.9) may pass
+/// a smaller prefix (`64` or `80` bytes), so always read fields through
+/// `DrawApiPtr` after checking `size`.
 #[repr(C)]
 pub struct ViseDrawApiV1 {
     pub size: u32,
     pub ctx: *mut c_void,
     pub viewport_width: f32,
     pub viewport_height: f32,
-    pub draw_rect: Option<
-        unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32),
-    >,
-    pub draw_rect_outline: Option<
-        unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32),
-    >,
+
+    // ABI 1.4 (64 bytes)
+    pub draw_rect: Option<FnDrawRect>,
+    pub draw_rect_outline: Option<FnDrawRectOutline>,
     pub draw_line: Option<
         unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32),
     >,
@@ -99,6 +131,117 @@ pub struct ViseDrawApiV1 {
     pub measure_text: Option<
         unsafe extern "C" fn(*mut c_void, ViseStrView, f32, *mut f32, *mut f32),
     >,
+
+    // ABI 1.8 (80 bytes)
+    pub draw_text_px: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            f32,
+            f32,
+            ViseStrView,
+            f32,
+            i32,
+            f32,
+            f32,
+            f32,
+            f32,
+            i32,
+        ),
+    >,
+    pub measure_text_px: Option<
+        unsafe extern "C" fn(*mut c_void, ViseStrView, f32, i32, *mut f32, *mut f32),
+    >,
+
+    // ABI 1.10 (136 bytes)
+    pub draw_rect_gradient: Option<FnDrawRectGradient>,
+    pub push_clip_rect: Option<unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32)>,
+    pub pop_clip_rect: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub create_canvas: Option<FnCreateCanvas>,
+    pub update_canvas: Option<FnUpdateCanvas>,
+    pub draw_canvas: Option<FnDrawCanvas>,
+    pub destroy_canvas: Option<FnDestroyCanvas>,
+}
+
+pub const DRAW_API_1_4_SIZE: u32 = (offset_of!(ViseDrawApiV1, measure_text) + 8) as u32;
+pub const DRAW_API_1_8_SIZE: u32 = (offset_of!(ViseDrawApiV1, measure_text_px) + 8) as u32;
+pub const DRAW_API_1_10_SIZE: u32 = (offset_of!(ViseDrawApiV1, destroy_canvas) + 8) as u32;
+
+/// Size-checked reader for a host-provided `*const ViseDrawApiV1` that never
+/// constructs an over-wide `&ViseDrawApiV1` reference on ABI 1.4..1.9 hosts.
+#[derive(Clone, Copy)]
+pub struct DrawApiPtr {
+    ptr: *const ViseDrawApiV1,
+    size: u32,
+}
+
+impl DrawApiPtr {
+    pub unsafe fn from_raw(ptr: *const ViseDrawApiV1) -> Option<Self> {
+        if ptr.is_null() {
+            return None;
+        }
+        let size = unsafe { addr_of!((*ptr).size).read() };
+        if size < DRAW_API_1_4_SIZE {
+            return None;
+        }
+        Some(Self { ptr, size })
+    }
+
+    pub fn ctx(self) -> *mut c_void {
+        unsafe { addr_of!((*self.ptr).ctx).read() }
+    }
+
+    pub fn viewport(self) -> (f32, f32) {
+        unsafe {
+            (
+                addr_of!((*self.ptr).viewport_width).read(),
+                addr_of!((*self.ptr).viewport_height).read(),
+            )
+        }
+    }
+
+    pub fn draw_rect(self) -> Option<FnDrawRect> {
+        unsafe { addr_of!((*self.ptr).draw_rect).read() }
+    }
+
+    pub fn draw_rect_outline(self) -> Option<FnDrawRectOutline> {
+        unsafe { addr_of!((*self.ptr).draw_rect_outline).read() }
+    }
+
+    pub fn has_canvas_abi_1_10(self) -> bool {
+        self.size >= DRAW_API_1_10_SIZE
+            && self.create_canvas().is_some()
+            && self.update_canvas().is_some()
+            && self.draw_canvas().is_some()
+            && self.destroy_canvas().is_some()
+    }
+
+    pub fn create_canvas(self) -> Option<FnCreateCanvas> {
+        if self.size < DRAW_API_1_10_SIZE {
+            return None;
+        }
+        unsafe { addr_of!((*self.ptr).create_canvas).read() }
+    }
+
+    pub fn update_canvas(self) -> Option<FnUpdateCanvas> {
+        if self.size < DRAW_API_1_10_SIZE {
+            return None;
+        }
+        unsafe { addr_of!((*self.ptr).update_canvas).read() }
+    }
+
+    pub fn draw_canvas(self) -> Option<FnDrawCanvas> {
+        if self.size < DRAW_API_1_10_SIZE {
+            return None;
+        }
+        unsafe { addr_of!((*self.ptr).draw_canvas).read() }
+    }
+
+    pub fn destroy_canvas(self) -> Option<FnDestroyCanvas> {
+        if self.size < DRAW_API_1_10_SIZE {
+            return None;
+        }
+        unsafe { addr_of!((*self.ptr).destroy_canvas).read() }
+    }
 }
 
 #[repr(C)]
@@ -231,7 +374,7 @@ pub struct ViseHostApiV1 {
     pub register_hook: *const c_void,
     pub unregister_hook: *const c_void,
 
-    // ABI 1.7
+    // ABI 1.7 (unchanged through ABI 1.10)
     pub read_log: *const c_void,
 }
 
@@ -255,12 +398,12 @@ pub struct ViseUiDrawBridge {
     pub same_line: Option<unsafe extern "C" fn(*mut c_void)>,
     pub push_style_color: Option<unsafe extern "C" fn(*mut c_void, u32, f32, f32, f32, f32)>,
     pub pop_style_color: Option<unsafe extern "C" fn(*mut c_void, i32)>,
-    pub draw_rect:
-        Option<unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32)>,
+    pub draw_rect: Option<FnDrawRect>,
     pub draw_text:
         Option<unsafe extern "C" fn(*mut c_void, f32, f32, *const c_char, f32, f32, f32, f32)>,
-    pub draw_line:
-        Option<unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32)>,
+    pub draw_line: Option<
+        unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32),
+    >,
     pub draw_image: Option<
         unsafe extern "C" fn(*mut c_void, *const c_char, f32, f32, f32, f32, f32, f32, f32, f32) -> i32,
     >,
@@ -274,18 +417,14 @@ pub struct ViseUiDrawBridge {
     >,
 
     // Appended for live streaming RGBA8 canvases and clipped phone/HUD layout.
-    pub create_canvas: Option<unsafe extern "C" fn(*mut c_void, u32, u32) -> u32>,
-    pub update_canvas:
-        Option<unsafe extern "C" fn(*mut c_void, u32, *const u8, usize, u32) -> i32>,
-    pub draw_canvas:
-        Option<unsafe extern "C" fn(*mut c_void, u32, f32, f32, f32, f32, f32, f32, f32, f32) -> i32>,
-    pub destroy_canvas: Option<unsafe extern "C" fn(*mut c_void, u32)>,
+    pub create_canvas: Option<FnCreateCanvas>,
+    pub update_canvas: Option<FnUpdateCanvas>,
+    pub draw_canvas: Option<FnDrawCanvas>,
+    pub destroy_canvas: Option<FnDestroyCanvas>,
     pub get_viewport_size: Option<unsafe extern "C" fn(*mut c_void, *mut f32, *mut f32)>,
     pub push_clip_rect: Option<unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32)>,
     pub pop_clip_rect: Option<unsafe extern "C" fn(*mut c_void)>,
-    pub draw_rect_outline: Option<
-        unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32),
-    >,
+    pub draw_rect_outline: Option<FnDrawRectOutline>,
 }
 
 unsafe impl Send for ViseUiDrawBridge {}
@@ -364,11 +503,17 @@ pub struct ViseGameUiApiPrefix {
 unsafe impl Send for ViseGameUiApiPrefix {}
 unsafe impl Sync for ViseGameUiApiPrefix {}
 
-// Compile-time ABI layout assertions verified against VISE v0.6.2 C headers.
+// Compile-time ABI layout assertions verified against VISE v0.9.0 C headers.
 const _: () = {
     assert!(size_of::<ViseStrView>() == 16);
     assert!(size_of::<ViseHandle>() == 8);
-    assert!(size_of::<ViseDrawApiV1>() == 64);
+    assert!(DRAW_API_1_4_SIZE == 64);
+    assert!(DRAW_API_1_8_SIZE == 80);
+    assert!(DRAW_API_1_10_SIZE == 136);
+    assert!(size_of::<ViseDrawApiV1>() == 136);
+    assert!(offset_of!(ViseDrawApiV1, draw_rect_gradient) == 80);
+    assert!(offset_of!(ViseDrawApiV1, create_canvas) == 104);
+    assert!(offset_of!(ViseDrawApiV1, destroy_canvas) == 128);
     assert!(size_of::<ViseNativeCtxV1>() == 304);
     assert!(size_of::<ViseTargetImageInfoV1>() == 40);
     assert!(size_of::<VisePluginInfoV1>() == 56);
@@ -390,21 +535,50 @@ pub const HOST_ABI_1_2_SIZE: u32 = (offset_of!(ViseHostApiV1, target_image) + 8)
 pub const HOST_ABI_1_4_SIZE: u32 = (offset_of!(ViseHostApiV1, unregister_key) + 8) as u32;
 
 /// Thread-safe handle to the host API pointer valid between `vise_plugin_init`
-/// and `vise_plugin_shutdown`.
+/// and `vise_plugin_shutdown`. Always uses size-checked raw reads so older
+/// ABI 1.2..1.6 hosts never suffer out-of-bounds references.
 #[derive(Clone, Copy)]
 pub struct HostPtr(pub *const ViseHostApiV1);
 unsafe impl Send for HostPtr {}
 unsafe impl Sync for HostPtr {}
 
 impl HostPtr {
+    pub fn header(self) -> Option<(u32, u16, u16, *mut c_void)> {
+        if self.0.is_null() {
+            return None;
+        }
+        unsafe {
+            let size = addr_of!((*self.0).size).read();
+            let major = addr_of!((*self.0).abi_major).read();
+            let minor = addr_of!((*self.0).abi_minor).read();
+            let ctx = addr_of!((*self.0).ctx).read();
+            Some((size, major, minor, ctx))
+        }
+    }
+
+    pub fn ctx(self) -> *mut c_void {
+        if self.0.is_null() {
+            return std::ptr::null_mut();
+        }
+        unsafe { addr_of!((*self.0).ctx).read() }
+    }
+
+    pub fn abi_version(self) -> (u16, u16) {
+        self.header().map_or((0, 0), |(_, maj, min, _)| (maj, min))
+    }
+
+    pub fn supports_abi_1_4(self) -> bool {
+        self.header()
+            .is_some_and(|(size, _, minor, _)| minor >= 4 && size >= HOST_ABI_1_4_SIZE)
+    }
+
     pub fn log_info(self, msg: &str) {
         if self.0.is_null() {
             return;
         }
         unsafe {
-            let h = &*self.0;
-            if let Some(f) = h.log {
-                f(h.ctx, VISE_LOG_INFO, ViseStrView::from_str(msg));
+            if let Some(f) = addr_of!((*self.0).log).read() {
+                f(self.ctx(), VISE_LOG_INFO, ViseStrView::from_str(msg));
             }
         }
     }
@@ -414,22 +588,117 @@ impl HostPtr {
             return false;
         }
         unsafe {
-            let h = &*self.0;
-            let Some(f) = h.query_capability else {
+            let Some(f) = addr_of!((*self.0).query_capability).read() else {
                 return false;
             };
             let mut present = 0i32;
-            f(h.ctx, ViseStrView::from_str(name), &mut present) == VISE_OK && present != 0
+            f(self.ctx(), ViseStrView::from_str(name), &mut present) == VISE_OK && present != 0
         }
     }
 
-    pub fn supports_abi_1_4(self) -> bool {
+    pub fn register_tick(self, f_cb: ViseTickFn) -> Result<ViseHandle, i32> {
+        let mut handle = ViseHandle::default();
         if self.0.is_null() {
-            return false;
+            return Err(VISE_ERR_INVALID_ARG);
         }
         unsafe {
-            let h = &*self.0;
-            h.abi_minor >= 4 && h.size >= HOST_ABI_1_4_SIZE
+            let Some(reg) = addr_of!((*self.0).register_tick).read() else {
+                return Err(VISE_ERR_NOT_SUPPORTED);
+            };
+            let rc = reg(self.ctx(), f_cb, std::ptr::null_mut(), &mut handle);
+            if rc == VISE_OK { Ok(handle) } else { Err(rc) }
+        }
+    }
+
+    pub fn unregister_tick(self, handle: ViseHandle) {
+        if self.0.is_null() || !handle.is_valid() {
+            return;
+        }
+        unsafe {
+            if let Some(f) = addr_of!((*self.0).unregister_tick).read() {
+                let _ = f(self.ctx(), handle);
+            }
+        }
+    }
+
+    pub fn register_ui(self, tab_name: &'static [u8], f_cb: ViseUiFn) -> Result<ViseHandle, i32> {
+        let mut handle = ViseHandle::default();
+        if self.0.is_null() {
+            return Err(VISE_ERR_INVALID_ARG);
+        }
+        unsafe {
+            let Some(reg) = addr_of!((*self.0).register_ui).read() else {
+                return Err(VISE_ERR_NOT_SUPPORTED);
+            };
+            let rc = reg(
+                self.ctx(),
+                ViseStrView::from_bytes(tab_name),
+                f_cb,
+                std::ptr::null_mut(),
+                &mut handle,
+            );
+            if rc == VISE_OK { Ok(handle) } else { Err(rc) }
+        }
+    }
+
+    pub fn unregister_ui(self, handle: ViseHandle) {
+        if self.0.is_null() || !handle.is_valid() {
+            return;
+        }
+        unsafe {
+            if let Some(f) = addr_of!((*self.0).unregister_ui).read() {
+                let _ = f(self.ctx(), handle);
+            }
+        }
+    }
+
+    pub fn register_hud(self, f_cb: ViseHudFn) -> Result<ViseHandle, i32> {
+        if !self.supports_abi_1_4() {
+            return Err(VISE_ERR_NOT_SUPPORTED);
+        }
+        let mut handle = ViseHandle::default();
+        unsafe {
+            let Some(reg) = addr_of!((*self.0).register_hud).read() else {
+                return Err(VISE_ERR_NOT_SUPPORTED);
+            };
+            let rc = reg(self.ctx(), f_cb, std::ptr::null_mut(), &mut handle);
+            if rc == VISE_OK { Ok(handle) } else { Err(rc) }
+        }
+    }
+
+    pub fn unregister_hud(self, handle: ViseHandle) {
+        if !self.supports_abi_1_4() || !handle.is_valid() {
+            return;
+        }
+        unsafe {
+            if let Some(f) = addr_of!((*self.0).unregister_hud).read() {
+                let _ = f(self.ctx(), handle);
+            }
+        }
+    }
+
+    pub fn register_key(self, f_cb: ViseKeyFn) -> Result<ViseHandle, i32> {
+        if !self.supports_abi_1_4() {
+            return Err(VISE_ERR_NOT_SUPPORTED);
+        }
+        let mut handle = ViseHandle::default();
+        unsafe {
+            let Some(reg) = addr_of!((*self.0).register_key).read() else {
+                return Err(VISE_ERR_NOT_SUPPORTED);
+            };
+            let rc = reg(self.ctx(), f_cb, std::ptr::null_mut(), &mut handle);
+            if rc == VISE_OK { Ok(handle) } else { Err(rc) }
+        }
+    }
+
+    pub fn unregister_key(self, handle: ViseHandle) {
+        if !self.supports_abi_1_4() || !handle.is_valid() {
+            return;
+        }
+        unsafe {
+            if let Some(f) = addr_of!((*self.0).unregister_key).read() {
+                let _ = f(self.ctx(), handle);
+            }
         }
     }
 
@@ -438,10 +707,9 @@ impl HostPtr {
             return None;
         }
         unsafe {
-            let h = &*self.0;
-            let f = h.invoke_native?;
+            let f = addr_of!((*self.0).invoke_native).read()?;
             let mut ctx = ViseNativeCtxV1::new(args);
-            if f(h.ctx, hash, &mut ctx) == VISE_OK {
+            if f(self.ctx(), hash, &mut ctx) == VISE_OK {
                 Some([ctx.returns[0], ctx.returns[1]])
             } else {
                 None
@@ -454,10 +722,9 @@ impl HostPtr {
             return None;
         }
         unsafe {
-            let h = &*self.0;
-            let f = h.target_image?;
+            let f = addr_of!((*self.0).target_image).read()?;
             let mut info = ViseTargetImageInfoV1::default();
-            if f(h.ctx, &mut info) == VISE_OK && info.base_address != 0 {
+            if f(self.ctx(), &mut info) == VISE_OK && info.base_address != 0 {
                 let build = info.build.as_str().to_string();
                 Some((info.base_address as usize, info.image_size as usize, build))
             } else {
@@ -478,7 +745,8 @@ fn vise_core_module() -> *mut c_void {
 static UI_BRIDGE: OnceLock<ViseUiDrawBridge> = OnceLock::new();
 static GAMEUI_BRIDGE: Mutex<Option<ViseGameUiApiPrefix>> = Mutex::new(None);
 
-/// Fetches and caches `ViseUiDrawBridge` from `vise_core.dll` (requires canvas support).
+/// Fetches and caches `ViseUiDrawBridge` from `vise_core.dll` (used for the
+/// `register_ui` settings tab and as a fallback canvas bridge on ABI 1.4..1.9).
 pub fn ui_bridge() -> Option<&'static ViseUiDrawBridge> {
     if let Some(b) = UI_BRIDGE.get() {
         return Some(b);

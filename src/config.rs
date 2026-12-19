@@ -223,6 +223,17 @@ pub fn update(new_cfg: Config) {
     }
 }
 
+/// Syncs `enabled` into the in-memory config when toggled via hotkey so
+/// "Save to Phone2D.ini" and external INI reloads stay consistent.
+pub fn set_enabled(enabled: bool) {
+    let Some(m) = CURRENT.get() else { return };
+    let mut cur = m.lock().unwrap_or_else(|e| e.into_inner());
+    if cur.enabled != enabled {
+        cur.enabled = enabled;
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 /// Writes the current configuration back to `Phone2D.ini` and refreshes the
 /// watched file mtime so the write does not trigger a redundant hot-reload.
 pub fn save() -> Result<(), String> {
@@ -305,6 +316,7 @@ pub fn poll_reload() -> Config {
                 }
                 *cur = new_cfg.clone();
                 crate::capture::set_capture_fps(new_cfg.capture_fps);
+                crate::runtime::set_toggle_key(new_cfg.toggle_key);
                 GENERATION.fetch_add(1, Ordering::AcqRel);
                 log::info(&format!(
                     "config: reloaded Phone2D.ini (enabled={}, keep_3p={}, scale={:.2}, margin=({},{}), toggle_vk={:#x})",

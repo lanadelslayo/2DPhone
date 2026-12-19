@@ -1,10 +1,12 @@
 //! Native VISE script tick (`host->register_tick`) and keyboard handler
 //! (`host->register_key`) for Phone2D.
 //!
-//! Runs directly on VISE's game-frame script tick (ABI 1.2+, `game_tick = frame`)
-//! with zero `ViceHook.dll` fiber overhead:
+//! Runs directly on VISE's game-frame script tick (ABI 1.2..1.10, `game_tick = frame`)
+//! with zero filesystem I/O and zero blocking locks on the script thread:
 //! - Monitors mobile phone, CellCam, and 1st-person camera states via `invoke_native`.
-//! - Applies/restores the 4 signature-verified 3rd-person camera patches via `target_image`.
+//! - Applies/restores the 4 signature-verified 3rd-person camera patches via `target_image`
+//!   only once both VISE's DX12 overlay and D3D12 phone capture are live (never leaves
+//!   the player blind in 3P if the overlay is disabled or unavailable).
 //! - Syncs VISE's `gameui.phone.screen_rect` to our 2D phone while open so VISE Luau
 //!   phone apps align directly onto the 2D phone screen.
 //! - Shows native GTA VI HUD toast notifications on toggle (`F6` default).
@@ -32,6 +34,10 @@ const FP_DEBOUNCE: Duration = Duration::from_millis(250);
 /// The 3P patch must have been on this long before a switch to 1P with the phone out
 /// hands the phone back to the game (keeps the Camera app's 1P exit from tripping it).
 const HANDBACK_MIN_PATCH_AGE: Duration = Duration::from_millis(1000);
+/// If `GET_MOBILE_PHONE_STATE_FOR_PED` stays closed (`<= 0`) this long while
+/// `IS_PED_MOBILE_PHONE_ACTIVE` still lingers `true`, stop treating the phone as busy
+/// so `was_third_person` cannot get stuck.
+const CLOSED_LINGER_TIMEOUT: Duration = Duration::from_millis(1000);
 
 static TOGGLE_VK: AtomicI32 = AtomicI32::new(0x75);
 static PENDING_TOGGLE_NOTIFY: AtomicBool = AtomicBool::new(false);
@@ -52,6 +58,7 @@ struct TickState {
     fp_stable: Option<bool>,
     fp_raw_last: bool,
     fp_raw_since: Instant,
+    closed_since: Option<Instant>,
     session_handed_back: bool,
     patch_on_since: Option<Instant>,
     prev_open: bool,
@@ -85,6 +92,7 @@ pub fn init(host: HostPtr) {
         fp_stable: None,
         fp_raw_last: false,
         fp_raw_since: now,
+        closed_since: Some(now),
         session_handed_back: false,
         patch_on_since: None,
         prev_open: false,
@@ -103,9 +111,10 @@ pub fn shutdown() {
     if let Ok(mut guard) = state_slot().lock() {
         if let Some(st) = guard.as_mut() {
             if st.applied_phone_rect.is_some() {
-                if let Some(orig) = st.saved_phone_rect {
+                if let Some(orig) = st.saved_phone_rect.take() {
                     let _ = vise_abi::phone_set_screen_rect(orig);
                 }
+                st.applied_phone_rect = None;
             }
         }
         *guard = None;
@@ -155,7 +164,7 @@ fn sync_gameui_phone_rect(st: &mut TickState) {
             }
         }
         (None, Some(_)) => {
-            if let Some(orig) = st.saved_phone_rect {
+            if let Some(orig) = st.saved_phone_rect.take() {
                 let _ = vise_abi::phone_set_screen_rect(orig);
             }
             st.applied_phone_rect = None;
@@ -174,8 +183,7 @@ pub unsafe extern "C" fn on_tick(_user: *mut std::ffi::c_void, _dt_seconds: f64)
         return;
     };
 
-    // Hot-reload Phone2D.ini at most every 500 ms and sync cached config.
-    let _ = config::poll_reload();
+    // Sync cached config lock-free via atomic generation (INI mtime polling runs on `phone2d-bg`).
     let gen_now = config::generation();
     if gen_now != st.cfg_gen {
         st.cfg = config::current();
@@ -186,6 +194,7 @@ pub unsafe extern "C" fn on_tick(_user: *mut std::ffi::c_void, _dt_seconds: f64)
 
     if PENDING_TOGGLE_NOTIFY.swap(false, Ordering::AcqRel) {
         let now_on = USER_ENABLED.load(Ordering::Relaxed);
+        config::set_enabled(now_on);
         let msg = if now_on {
             "Phone2D: Enabled (3rd-person 2D phone)"
         } else {
@@ -212,7 +221,7 @@ pub unsafe extern "C" fn on_tick(_user: *mut std::ffi::c_void, _dt_seconds: f64)
                     "tick: active on build='{build}' base={base:#x} size={image_size}"
                 ));
             }
-            match patch::init(base) {
+            match patch::init(base, image_size) {
                 Ok(()) => st.patch_ready = true,
                 Err(e) => {
                     log::warn(&format!(
@@ -273,7 +282,17 @@ pub unsafe extern "C" fn on_tick(_user: *mut std::ffi::c_void, _dt_seconds: f64)
         }
         let in_fp = st.fp_stable.unwrap_or(raw_fp);
 
-        let phone_busy = phone_open || phone_active;
+        // Guard against `IS_PED_MOBILE_PHONE_ACTIVE` lingering `true` after the
+        // phone state already dropped to closed (`<= 0`).
+        if phone_open || state_i32 == 5 {
+            st.closed_since = None;
+        } else {
+            st.closed_since.get_or_insert(now);
+        }
+        let active_lingering_closed = st
+            .closed_since
+            .is_some_and(|t| now.duration_since(t) >= CLOSED_LINGER_TIMEOUT);
+        let phone_busy = phone_open || (phone_active && !active_lingering_closed);
         if !phone_busy {
             st.was_third_person = !in_fp;
             st.session_handed_back = false;
@@ -282,9 +301,9 @@ pub unsafe extern "C" fn on_tick(_user: *mut std::ffi::c_void, _dt_seconds: f64)
         let enabled = USER_ENABLED.load(Ordering::Relaxed);
         let cam_app_fp = st.cfg.allow_camera_app_first_person && cell_cam;
 
-        // Switching to 1st person with the phone out: hand the phone back to the
-        // game's own 1P mode until it is put away.
-        if phone_busy
+        // Switching to 1st person while the phone is open: hand the phone back
+        // to the game's own 1P mode until it is put away.
+        if phone_open
             && st.was_third_person
             && in_fp
             && !cell_cam
@@ -300,11 +319,16 @@ pub unsafe extern "C" fn on_tick(_user: *mut std::ffi::c_void, _dt_seconds: f64)
             );
         }
 
-        // Keep the native 3rd-person camera active whenever Phone2D is enabled,
-        // player is in 3rd person, and Camera app is not active.
+        // Only engage the 3P camera bypass when BOTH VISE's DX12 overlay and
+        // D3D12 phone capture are live, so the player is never stuck in 3P
+        // without a visible 2D phone if the overlay is disabled or deferred.
+        let pipeline_ready = hud::overlay_ready() && capture::installed();
         if st.patch_ready {
-            let want_patch =
-                enabled && st.cfg.keep_third_person && !cam_app_fp && st.was_third_person;
+            let want_patch = enabled
+                && pipeline_ready
+                && st.cfg.keep_third_person
+                && !cam_app_fp
+                && st.was_third_person;
             patch::set_enabled(want_patch);
             if want_patch {
                 st.patch_on_since.get_or_insert(now);
@@ -314,6 +338,7 @@ pub unsafe extern "C" fn on_tick(_user: *mut std::ffi::c_void, _dt_seconds: f64)
         }
 
         let show = enabled
+            && pipeline_ready
             && phone_open
             && !cam_app_fp
             && (st.cfg.always_show_in_first_person || st.was_third_person);
@@ -326,10 +351,10 @@ pub unsafe extern "C" fn on_tick(_user: *mut std::ffi::c_void, _dt_seconds: f64)
         st.prev_open = phone_open;
         SHOW_2D_PHONE.store(show, Ordering::Release);
 
-        // Camera diagnostics (VirtualQuery-guarded reads) only on phone state
-        // changes, or every frame when debug_log is on.
+        // Log concise state transitions without kernel VirtualQuery syscalls;
+        // full camera pointer dumps run only when `debug_log = true`.
         let state_changed = phone_open != st.last_phone_open || phone_state != st.last_state;
-        if state_changed || st.cfg.debug_log {
+        if st.cfg.debug_log {
             let cam_info = patch::debug_camera_summary();
             if state_changed || cam_info != st.last_cam_info {
                 log::info(&format!(
@@ -340,6 +365,13 @@ pub unsafe extern "C" fn on_tick(_user: *mut std::ffi::c_void, _dt_seconds: f64)
                 st.last_state = phone_state;
                 st.last_cam_info = cam_info;
             }
+        } else if state_changed {
+            log::info(&format!(
+                "state: phone_open={phone_open} (state={state_i32}, active={phone_active}) show_2d={show} was_3p={} fp={in_fp}/{raw_fp} cell_cam={cell_cam}",
+                st.was_third_person
+            ));
+            st.last_phone_open = phone_open;
+            st.last_state = phone_state;
         }
     } else {
         if st.prev_open || st.last_phone_open {

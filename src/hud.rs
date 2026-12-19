@@ -1,29 +1,39 @@
 //! GPU-rendered 2D smartphone HUD & live in-game settings panel via VISE's
-//! `Dx12ImGuiOverlay` (`ViseUiDrawBridge`).
+//! DX12 ImGui overlay.
 //!
-//! Replaces the legacy Win32 layered window + GDI DIB + CPU bilinear scaler:
-//! - Renders directly inside the game's DX12 swapchain (works in exclusive
-//!   fullscreen, HDR, DLSS/FSR Frame Generation, and never floats over other
-//!   windows on Alt+Tab).
-//! - Streams the captured 512x1024 phone texture into a live DX12 GPU canvas
-//!   (`create_canvas` / `update_canvas` / `draw_canvas`) with hardware bilinear
-//!   filtering and precomputed anti-aliased rounded screen corners.
+//! - On VISE v0.9.0+ (ABI 1.10), renders the smartphone bezel and streams the
+//!   512x1024 phone screen directly through the public `vise_draw_api_v1` C ABI
+//!   (`create_canvas` / `update_canvas` / `draw_canvas` / `destroy_canvas`),
+//!   falling back seamlessly to `ViseUiDrawBridge` on VISE v0.6.2..v0.8.x hosts.
 //! - Exposes an inline **Phone2D** settings tab inside VISE's `Insert`/`F2`
-//!   overlay window for live scale/margin/FPS tweaking and saving to `Phone2D.ini`.
+//!   overlay window (with `##Phone2D`-scoped Dear ImGui IDs) for live tweaking
+//!   and saving to `Phone2D.ini`.
 
-use std::ffi::CString;
+use std::ffi::{CString, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::capture::{self, PHONE_H, PHONE_W};
 use crate::config::{self, Config};
-use crate::vise_abi::{self, ViseDrawApiV1, ViseUiDrawBridge};
-use crate::{SHOW_2D_PHONE, USER_ENABLED, log, perf};
+use crate::vise_abi::{
+    self, DrawApiPtr, FnCreateCanvas, FnDestroyCanvas, FnDrawCanvas, FnDrawRect,
+    FnDrawRectOutline, FnUpdateCanvas, ViseDrawApiV1,
+};
+use crate::{SHOW_2D_PHONE, USER_ENABLED, log, patch, perf};
 
 static OVERLAY_READY: AtomicBool = AtomicBool::new(false);
+static USING_ABI_1_10: AtomicBool = AtomicBool::new(false);
 static CANVAS_ID: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_SCREEN_RECT: Mutex<Option<[f32; 4]>> = Mutex::new(None);
+
+struct CanvasDestructor {
+    ctx: *mut c_void,
+    destroy: FnDestroyCanvas,
+}
+unsafe impl Send for CanvasDestructor {}
+
+static CANVAS_DTOR: Mutex<Option<CanvasDestructor>> = Mutex::new(None);
 
 pub fn overlay_ready() -> bool {
     OVERLAY_READY.load(Ordering::Acquire)
@@ -36,10 +46,48 @@ pub fn active_screen_rect() -> Option<[f32; 4]> {
     *ACTIVE_SCREEN_RECT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Resolved per-frame drawing backend: prefers public ABI 1.10 `vise_draw_api_v1`,
+/// falling back to `ViseUiDrawBridge` on ABI 1.4..1.9 hosts.
+struct DrawBackend {
+    ctx: *mut c_void,
+    draw_rect: FnDrawRect,
+    draw_rect_outline: FnDrawRectOutline,
+    create_canvas: FnCreateCanvas,
+    update_canvas: FnUpdateCanvas,
+    draw_canvas: FnDrawCanvas,
+    destroy_canvas: FnDestroyCanvas,
+    is_abi_1_10: bool,
+}
+
+fn resolve_backend(draw: DrawApiPtr) -> Option<DrawBackend> {
+    if draw.has_canvas_abi_1_10() {
+        return Some(DrawBackend {
+            ctx: draw.ctx(),
+            draw_rect: draw.draw_rect()?,
+            draw_rect_outline: draw.draw_rect_outline()?,
+            create_canvas: draw.create_canvas()?,
+            update_canvas: draw.update_canvas()?,
+            draw_canvas: draw.draw_canvas()?,
+            destroy_canvas: draw.destroy_canvas()?,
+            is_abi_1_10: true,
+        });
+    }
+    let bridge = vise_abi::ui_bridge()?;
+    Some(DrawBackend {
+        ctx: bridge.ctx,
+        draw_rect: bridge.draw_rect?,
+        draw_rect_outline: bridge.draw_rect_outline?,
+        create_canvas: bridge.create_canvas?,
+        update_canvas: bridge.update_canvas?,
+        draw_canvas: bridge.draw_canvas?,
+        destroy_canvas: bridge.destroy_canvas?,
+        is_abi_1_10: false,
+    })
+}
+
 /// Precomputed corner alpha mask for the 512x1024 phone screen texture:
 /// only pixels in the 4 rounded corners need alpha < 255.
 struct CornerMask {
-    /// `(pixel_index_u32, alpha_u8)` for pixels where `alpha < 255`.
     entries: Vec<(usize, u8)>,
 }
 
@@ -79,7 +127,6 @@ fn apply_opaque_rounded_alpha(rgba: &mut [u8]) {
     if rgba.len() < expected {
         return;
     }
-    // Fast opaque pass (RGBA8 little-endian: byte 3 is high byte of u32).
     let (prefix, words, suffix) = unsafe { rgba[..expected].align_to_mut::<u32>() };
     if prefix.is_empty() && suffix.is_empty() {
         for px in words.iter_mut() {
@@ -101,7 +148,7 @@ struct HudState {
     last_poll: Instant,
     staging: Vec<u8>,
     has_frame: bool,
-    was_eligible: bool,
+    last_session_id: u64,
     cfg: Config,
     cfg_gen: u64,
 }
@@ -115,7 +162,7 @@ impl HudState {
             last_poll: now,
             staging: Vec::new(),
             has_frame: false,
-            was_eligible: false,
+            last_session_id: 0,
             cfg: config::current(),
             cfg_gen: config::generation(),
         }
@@ -128,38 +175,47 @@ fn hud_state() -> &'static Mutex<HudState> {
     HUD.get_or_init(|| Mutex::new(HudState::new()))
 }
 
-fn ensure_canvas(bridge: &ViseUiDrawBridge) -> u32 {
+fn ensure_canvas(backend: &DrawBackend) -> u32 {
     let id = CANVAS_ID.load(Ordering::Acquire);
     if id != 0 {
         return id;
     }
-    let Some(create) = bridge.create_canvas else {
-        return 0;
-    };
-    let created = unsafe { create(bridge.ctx, PHONE_W, PHONE_H) };
+    let created = unsafe { (backend.create_canvas)(backend.ctx, PHONE_W, PHONE_H) };
     if created != 0 {
         CANVAS_ID.store(created, Ordering::Release);
+        if let Ok(mut dtor) = CANVAS_DTOR.try_lock() {
+            *dtor = Some(CanvasDestructor {
+                ctx: backend.ctx,
+                destroy: backend.destroy_canvas,
+            });
+        }
         log::info(&format!(
-            "hud: created VISE DX12 live canvas #{created} ({PHONE_W}x{PHONE_H})"
+            "hud: created VISE DX12 live canvas #{created} ({PHONE_W}x{PHONE_H}, backend={})",
+            if backend.is_abi_1_10 { "ABI 1.10" } else { "UI bridge" }
         ));
     }
     created
 }
 
 /// Called every rendered frame on VISE's DX12 overlay render thread via `host->register_hud`.
-pub unsafe extern "C" fn on_hud(_user: *mut std::ffi::c_void, draw: *const ViseDrawApiV1) {
-    if draw.is_null() {
+pub unsafe extern "C" fn on_hud(_user: *mut c_void, draw_raw: *const ViseDrawApiV1) {
+    let Some(draw) = (unsafe { DrawApiPtr::from_raw(draw_raw) }) else {
+        return;
+    };
+    let (vw, vh) = draw.viewport();
+    if vw < 64.0 || vh < 64.0 || !vw.is_finite() || !vh.is_finite() {
         return;
     }
-    let draw = unsafe { &*draw };
-    let (vw, vh) = (draw.viewport_width, draw.viewport_height);
-    if vw < 64.0 || vh < 64.0 {
+    let Some(backend) = resolve_backend(draw) else {
         return;
-    }
+    };
     if !OVERLAY_READY.swap(true, Ordering::AcqRel) {
+        USING_ABI_1_10.store(backend.is_abi_1_10, Ordering::Release);
         log::info(&format!(
-            "hud: VISE DX12 overlay active (viewport {vw:.0}x{vh:.0})"
+            "hud: VISE DX12 overlay active (viewport {vw:.0}x{vh:.0}, backend={})",
+            if backend.is_abi_1_10 { "ABI 1.10" } else { "UI bridge" }
         ));
+        crate::notify_bg();
     }
 
     let t0 = Instant::now();
@@ -176,15 +232,15 @@ pub unsafe extern "C" fn on_hud(_user: *mut std::ffi::c_void, draw: *const ViseD
     let dt = st.last_frame.elapsed().as_secs_f32().clamp(0.0, 0.05);
     st.last_frame = Instant::now();
 
-    let eligible = SHOW_2D_PHONE.load(Ordering::Acquire);
-    if eligible && !st.was_eligible {
+    // Only invalidate the cached screen frame when the phone session actually rolls over
+    // (toggling F6 off/on while the phone stays open preserves the live frame).
+    let sess = capture::session_id();
+    if sess != st.last_session_id {
+        st.last_session_id = sess;
         st.has_frame = false;
     }
-    st.was_eligible = eligible;
 
-    let Some(bridge) = vise_abi::ui_bridge() else {
-        return;
-    };
+    let eligible = SHOW_2D_PHONE.load(Ordering::Acquire);
 
     // Poll settled D3D12 readback at capture_fps and push directly to VISE's GPU canvas.
     if eligible
@@ -193,27 +249,41 @@ pub unsafe extern "C" fn on_hud(_user: *mut std::ffi::c_void, draw: *const ViseD
         st.last_poll = Instant::now();
         if capture::poll_into(&mut st.staging).is_some() {
             apply_opaque_rounded_alpha(&mut st.staging);
-            let canvas_id = ensure_canvas(bridge);
+            let mut canvas_id = ensure_canvas(&backend);
             if canvas_id != 0 {
-                if let Some(update) = bridge.update_canvas {
-                    let ok = unsafe {
-                        update(
-                            bridge.ctx,
-                            canvas_id,
-                            st.staging.as_ptr(),
-                            st.staging.len(),
-                            PHONE_W * 4,
-                        )
-                    };
-                    if ok != 0 {
-                        st.has_frame = true;
+                let mut ok = unsafe {
+                    (backend.update_canvas)(
+                        backend.ctx,
+                        canvas_id,
+                        st.staging.as_ptr(),
+                        st.staging.len(),
+                        PHONE_W * 4,
+                    )
+                };
+                // Self-heal if VISE's overlay was reset and cleared prior canvas IDs.
+                if ok == 0 {
+                    CANVAS_ID.store(0, Ordering::Release);
+                    canvas_id = ensure_canvas(&backend);
+                    if canvas_id != 0 {
+                        ok = unsafe {
+                            (backend.update_canvas)(
+                                backend.ctx,
+                                canvas_id,
+                                st.staging.as_ptr(),
+                                st.staging.len(),
+                                PHONE_W * 4,
+                            )
+                        };
                     }
+                }
+                if ok != 0 {
+                    st.has_frame = true;
                 }
             }
         }
     }
 
-    let has_content = !capture::installed() || capture::has_content();
+    let has_content = capture::installed() && capture::has_content();
     let want = eligible && has_content;
     let speed = 5.5f32; // ~180 ms slide animation
     if want {
@@ -233,7 +303,7 @@ pub unsafe extern "C" fn on_hud(_user: *mut std::ffi::c_void, draw: *const ViseD
         return;
     }
 
-    // Smartphone geometry in viewport pixels (matches v0.3.x visual proportions).
+    // Smartphone geometry in viewport pixels (matches v0.3.x/v0.4.x visual proportions).
     let phone_h = (vh * st.cfg.phone_scale).clamp(240.0, (vh - 32.0).max(240.0));
     let bezel = (phone_h * 0.024).round().max(6.0);
     let top_chin = (phone_h * 0.036).round().max(10.0);
@@ -245,19 +315,23 @@ pub unsafe extern "C" fn on_hud(_user: *mut std::ffi::c_void, draw: *const ViseD
     let outer_r = (body_w * 0.12).clamp(16.0, 42.0);
     let inner_r = (outer_r - bezel * 0.7).max(8.0);
 
-    // Cubic ease-out slide up from below the bottom-right corner.
+    // Cubic ease-out slide up from below the bottom-right corner; clamp resting
+    // origin inside viewport bounds so large margins never push the phone offscreen.
     let eased = 1.0 - (1.0 - st.anim).powi(3);
     let slide_offset = (1.0 - eased) * (body_h + st.cfg.margin_bottom as f32 + 24.0);
-    let body_x = vw - body_w - st.cfg.margin_right as f32;
-    let body_y = vh - body_h - st.cfg.margin_bottom as f32 + slide_offset;
+    let rest_x = (vw - body_w - st.cfg.margin_right as f32).clamp(8.0, (vw - body_w).max(8.0));
+    let rest_y = (vh - body_h - st.cfg.margin_bottom as f32).clamp(8.0, (vh - body_h).max(8.0));
+    let body_x = rest_x;
+    let body_y = rest_y + slide_offset;
     let scr_x = body_x + bezel;
     let scr_y = body_y + top_chin;
 
-    // Publish normalized screen rect once mostly slid in so VISE PhoneApps align here.
+    // Publish normalized resting screen rect immediately while showing so VISE
+    // Luau PhoneApps align onto the 2D phone without waiting for the slide to end.
     if let Ok(mut slot) = ACTIVE_SCREEN_RECT.try_lock() {
-        if want && st.anim > 0.9 {
-            let nx = (scr_x / vw).clamp(0.0, 0.99);
-            let ny = (scr_y / vh).clamp(0.0, 0.99);
+        if want {
+            let nx = ((rest_x + bezel) / vw).clamp(0.0, 0.99);
+            let ny = ((rest_y + top_chin) / vh).clamp(0.0, 0.99);
             let nw = (scr_w / vw).clamp(0.01, 1.0 - nx);
             let nh = (scr_h / vh).clamp(0.01, 1.0 - ny);
             *slot = Some([nx, ny, nw, nh]);
@@ -266,16 +340,14 @@ pub unsafe extern "C" fn on_hud(_user: *mut std::ffi::c_void, draw: *const ViseD
         }
     }
 
-    let Some(rect) = bridge.draw_rect else { return };
-    let Some(outline) = bridge.draw_rect_outline else {
-        return;
-    };
+    let rect = backend.draw_rect;
+    let outline = backend.draw_rect_outline;
 
     unsafe {
         // Layered soft drop shadow behind chassis.
         for (pad, alpha) in [(12.0f32, 0.10f32), (7.0, 0.16), (3.0, 0.24)] {
             rect(
-                bridge.ctx,
+                backend.ctx,
                 body_x - pad,
                 body_y - pad + 4.0,
                 body_w + pad * 2.0,
@@ -290,7 +362,7 @@ pub unsafe extern "C" fn on_hud(_user: *mut std::ffi::c_void, draw: *const ViseD
 
         // Matte charcoal smartphone chassis + subtle titanium outer rim.
         rect(
-            bridge.ctx,
+            backend.ctx,
             body_x,
             body_y,
             body_w,
@@ -302,7 +374,7 @@ pub unsafe extern "C" fn on_hud(_user: *mut std::ffi::c_void, draw: *const ViseD
             outer_r,
         );
         outline(
-            bridge.ctx,
+            backend.ctx,
             body_x,
             body_y,
             body_w,
@@ -319,7 +391,7 @@ pub unsafe extern "C" fn on_hud(_user: *mut std::ffi::c_void, draw: *const ViseD
         let sp_w = (body_w * 0.28).max(32.0);
         let sp_h = 4.5f32;
         rect(
-            bridge.ctx,
+            backend.ctx,
             body_x + (body_w - sp_w) * 0.5,
             body_y + (top_chin - sp_h) * 0.5,
             sp_w,
@@ -335,7 +407,7 @@ pub unsafe extern "C" fn on_hud(_user: *mut std::ffi::c_void, draw: *const ViseD
         let hb_w = (body_w * 0.36).max(40.0);
         let hb_h = 3.5f32;
         rect(
-            bridge.ctx,
+            backend.ctx,
             body_x + (body_w - hb_w) * 0.5,
             body_y + body_h - (bot_chin + hb_h) * 0.5,
             hb_w,
@@ -349,7 +421,7 @@ pub unsafe extern "C" fn on_hud(_user: *mut std::ffi::c_void, draw: *const ViseD
 
         // Dark screen backing (also covers waiting frames before first GPU sample).
         rect(
-            bridge.ctx,
+            backend.ctx,
             scr_x,
             scr_y,
             scr_w,
@@ -364,25 +436,27 @@ pub unsafe extern "C" fn on_hud(_user: *mut std::ffi::c_void, draw: *const ViseD
         // Live 512x1024 phone screen texture sampled on the GPU.
         let canvas_id = CANVAS_ID.load(Ordering::Acquire);
         if st.has_frame && canvas_id != 0 {
-            if let Some(draw_canvas) = bridge.draw_canvas {
-                let _ = draw_canvas(
-                    bridge.ctx,
-                    canvas_id,
-                    scr_x,
-                    scr_y,
-                    scr_w,
-                    scr_h,
-                    1.0,
-                    1.0,
-                    1.0,
-                    1.0,
-                );
+            let drew = (backend.draw_canvas)(
+                backend.ctx,
+                canvas_id,
+                scr_x,
+                scr_y,
+                scr_w,
+                scr_h,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+            );
+            if drew == 0 {
+                CANVAS_ID.store(0, Ordering::Release);
+                st.has_frame = false;
             }
         }
 
         // Crisp inner glass edge highlight.
         outline(
-            bridge.ctx,
+            backend.ctx,
             scr_x,
             scr_y,
             scr_w,
@@ -401,12 +475,21 @@ pub unsafe extern "C" fn on_hud(_user: *mut std::ffi::c_void, draw: *const ViseD
 }
 
 /// Inline settings UI rendered inside VISE's `Insert`/`F2` Overlay window under
-/// "Registered UI Tabs -> Phone2D".
-pub unsafe extern "C" fn on_ui(_user: *mut std::ffi::c_void) {
+/// "Registered UI Tabs -> Phone2D". All widget IDs are scoped with `##Phone2D`
+/// so they never collide with other plugins sharing the same ImGui window.
+pub unsafe extern "C" fn on_ui(_user: *mut c_void) {
     let Some(bridge) = vise_abi::ui_bridge() else {
         return;
     };
-    let (Some(text), Some(checkbox), Some(slider_f), Some(slider_i), Some(button), Some(same_line), Some(sep)) = (
+    let (
+        Some(text),
+        Some(checkbox),
+        Some(slider_f),
+        Some(slider_i),
+        Some(button),
+        Some(same_line),
+        Some(sep),
+    ) = (
         bridge.text,
         bridge.checkbox,
         bridge.slider_float,
@@ -414,7 +497,8 @@ pub unsafe extern "C" fn on_ui(_user: *mut std::ffi::c_void) {
         bridge.button,
         bridge.same_line,
         bridge.separator,
-    ) else {
+    )
+    else {
         return;
     };
 
@@ -430,9 +514,17 @@ pub unsafe extern "C" fn on_ui(_user: *mut std::ffi::c_void) {
     let mut cap_fps_i = cfg.capture_fps as i32;
 
     let status = format!(
-        "v{} | Capture: {} | Hotkey: {:#X}",
+        "v{} | HUD: {} | Capture: {} | 3P Patch: {} | Hotkey: {:#X}",
         env!("CARGO_PKG_VERSION"),
-        if capture::installed() { "D3D12 active" } else { "initializing..." },
+        if !overlay_ready() {
+            "waiting"
+        } else if USING_ABI_1_10.load(Ordering::Relaxed) {
+            "ABI 1.10"
+        } else {
+            "UI bridge"
+        },
+        if capture::installed() { "D3D12 active" } else { "waiting" },
+        if patch::is_active() { "ON" } else { "OFF" },
         cfg.toggle_key,
     );
 
@@ -441,27 +533,37 @@ pub unsafe extern "C" fn on_ui(_user: *mut std::ffi::c_void) {
             text(bridge.ctx, cs.as_ptr());
         }
 
-        if checkbox(bridge.ctx, c"Enabled (toggle hotkey)".as_ptr(), &mut enabled_i) != 0 {
+        if checkbox(bridge.ctx, c"Enabled (toggle hotkey)##Phone2D".as_ptr(), &mut enabled_i) != 0 {
             let on = enabled_i != 0;
             USER_ENABLED.store(on, Ordering::Relaxed);
             cfg.enabled = on;
             changed = true;
         }
-        if checkbox(bridge.ctx, c"Keep 3rd-Person Camera".as_ptr(), &mut keep_3p_i) != 0 {
+        if checkbox(bridge.ctx, c"Keep 3rd-Person Camera##Phone2D".as_ptr(), &mut keep_3p_i) != 0 {
             cfg.keep_third_person = keep_3p_i != 0;
             changed = true;
         }
-        if checkbox(bridge.ctx, c"Allow Camera App in 1st Person".as_ptr(), &mut cam_1p_i) != 0 {
+        if checkbox(
+            bridge.ctx,
+            c"Allow Camera App in 1st Person##Phone2D".as_ptr(),
+            &mut cam_1p_i,
+        ) != 0
+        {
             cfg.allow_camera_app_first_person = cam_1p_i != 0;
             changed = true;
         }
-        if checkbox(bridge.ctx, c"Always Show in 1st Person".as_ptr(), &mut always_1p_i) != 0 {
+        if checkbox(
+            bridge.ctx,
+            c"Always Show in 1st Person##Phone2D".as_ptr(),
+            &mut always_1p_i,
+        ) != 0
+        {
             cfg.always_show_in_first_person = always_1p_i != 0;
             changed = true;
         }
         if slider_f(
             bridge.ctx,
-            c"Phone Scale".as_ptr(),
+            c"Phone Scale##Phone2D".as_ptr(),
             &mut cfg.phone_scale,
             0.20,
             0.85,
@@ -472,34 +574,34 @@ pub unsafe extern "C" fn on_ui(_user: *mut std::ffi::c_void) {
         }
         if slider_i(
             bridge.ctx,
-            c"Margin Right (px)".as_ptr(),
+            c"Margin Right (px)##Phone2D".as_ptr(),
             &mut cfg.margin_right,
             0,
-            600,
+            1000,
         ) != 0
         {
             changed = true;
         }
         if slider_i(
             bridge.ctx,
-            c"Margin Bottom (px)".as_ptr(),
+            c"Margin Bottom (px)##Phone2D".as_ptr(),
             &mut cfg.margin_bottom,
             0,
-            600,
+            1000,
         ) != 0
         {
             changed = true;
         }
-        if slider_i(bridge.ctx, c"Capture FPS".as_ptr(), &mut cap_fps_i, 5, 60) != 0 {
+        if slider_i(bridge.ctx, c"Capture FPS##Phone2D".as_ptr(), &mut cap_fps_i, 5, 60) != 0 {
             cfg.capture_fps = cap_fps_i.clamp(5, 60) as u32;
             changed = true;
         }
-        if checkbox(bridge.ctx, c"Perf Log".as_ptr(), &mut perf_log_i) != 0 {
+        if checkbox(bridge.ctx, c"Perf Log##Phone2D".as_ptr(), &mut perf_log_i) != 0 {
             cfg.perf_log = perf_log_i != 0;
             changed = true;
         }
         same_line(bridge.ctx);
-        if checkbox(bridge.ctx, c"Debug Log".as_ptr(), &mut debug_log_i) != 0 {
+        if checkbox(bridge.ctx, c"Debug Log##Phone2D".as_ptr(), &mut debug_log_i) != 0 {
             cfg.debug_log = debug_log_i != 0;
             changed = true;
         }
@@ -508,13 +610,13 @@ pub unsafe extern "C" fn on_ui(_user: *mut std::ffi::c_void) {
             config::update(cfg);
         }
 
-        if button(bridge.ctx, c"Save to Phone2D.ini".as_ptr()) != 0 {
+        if button(bridge.ctx, c"Save to Phone2D.ini##Phone2D".as_ptr()) != 0 {
             if let Err(e) = config::save() {
                 log::warn(&format!("config: save failed: {e}"));
             }
         }
         same_line(bridge.ctx);
-        if button(bridge.ctx, c"Reset Defaults".as_ptr()) != 0 {
+        if button(bridge.ctx, c"Reset Defaults##Phone2D".as_ptr()) != 0 {
             let def = Config::default();
             USER_ENABLED.store(def.enabled, Ordering::Relaxed);
             config::update(def);
@@ -530,8 +632,11 @@ pub fn shutdown() {
         *slot = None;
     }
     let id = CANVAS_ID.swap(0, Ordering::AcqRel);
+    let dtor = CANVAS_DTOR.lock().ok().and_then(|mut g| g.take());
     if id != 0 {
-        if let Some(bridge) = vise_abi::ui_bridge() {
+        if let Some(d) = dtor {
+            unsafe { (d.destroy)(d.ctx, id) };
+        } else if let Some(bridge) = vise_abi::ui_bridge() {
             if let Some(destroy) = bridge.destroy_canvas {
                 unsafe { destroy(bridge.ctx, id) };
             }

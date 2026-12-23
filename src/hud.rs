@@ -12,7 +12,7 @@
 use std::ffi::{CString, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::capture::{self, PHONE_H, PHONE_W};
 use crate::config::{self, Config};
@@ -20,7 +20,7 @@ use crate::vise_abi::{
     self, DrawApiPtr, FnCreateCanvas, FnDestroyCanvas, FnDrawCanvas, FnDrawRect,
     FnDrawRectOutline, FnUpdateCanvas, ViseDrawApiV1,
 };
-use crate::{SHOW_2D_PHONE, USER_ENABLED, log, patch, perf};
+use crate::{SHOW_2D_PHONE, USER_ENABLED, log, patch, perf, runtime};
 
 static OVERLAY_READY: AtomicBool = AtomicBool::new(false);
 static USING_ABI_1_10: AtomicBool = AtomicBool::new(false);
@@ -145,8 +145,8 @@ fn apply_opaque_rounded_alpha(rgba: &mut [u8]) {
 struct HudState {
     anim: f32,
     last_frame: Instant,
-    last_poll: Instant,
     staging: Vec<u8>,
+    app: capture::AppFrame,
     has_frame: bool,
     last_session_id: u64,
     cfg: Config,
@@ -159,8 +159,8 @@ impl HudState {
         Self {
             anim: 0.0,
             last_frame: now,
-            last_poll: now,
             staging: Vec::new(),
+            app: capture::AppFrame::default(),
             has_frame: false,
             last_session_id: 0,
             cfg: config::current(),
@@ -242,12 +242,22 @@ pub unsafe extern "C" fn on_hud(_user: *mut c_void, draw_raw: *const ViseDrawApi
 
     let eligible = SHOW_2D_PHONE.load(Ordering::Acquire);
 
-    // Poll settled D3D12 readback at capture_fps and push directly to VISE's GPU canvas.
-    if eligible
-        && st.last_poll.elapsed() >= Duration::from_millis(capture::capture_interval_ms())
-    {
-        st.last_poll = Instant::now();
-        if capture::poll_into(&mut st.staging).is_some() {
+    // Script ticks stand still while the pause menu is up, so SHOW_2D_PHONE keeps its last
+    // value: look here instead. The phone goes at once and is back as it was afterwards.
+    let paused = (eligible || st.anim > 0.0) && (patch::pause_menu_open() || runtime::ticks_stopped());
+    capture::set_paused(paused);
+    if paused {
+        perf::OVERLAY_NS.fetch_add(perf::ns_since(t0), Ordering::Relaxed);
+        return;
+    }
+
+    // Every frame: a finished copy is shown at once. Copies are made at capture_fps.
+    if eligible {
+        let HudState { staging, app, has_frame, .. } = &mut *st;
+        if !*has_frame {
+            app.forget();
+        }
+        if capture::poll_into(staging, app).is_some() {
             apply_opaque_rounded_alpha(&mut st.staging);
             let mut canvas_id = ensure_canvas(&backend);
             if canvas_id != 0 {
@@ -641,5 +651,65 @@ pub fn shutdown() {
                 unsafe { destroy(bridge.ctx, id) };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static DRAWS: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "C" fn rect(
+        _: *mut c_void, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32,
+    ) {
+        DRAWS.fetch_add(1, Ordering::Relaxed);
+    }
+    unsafe extern "C" fn outline(
+        _: *mut c_void, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32,
+    ) {
+        DRAWS.fetch_add(1, Ordering::Relaxed);
+    }
+    unsafe extern "C" fn create(_: *mut c_void, _: u32, _: u32) -> u32 {
+        1
+    }
+    unsafe extern "C" fn update(_: *mut c_void, _: u32, _: *const u8, _: usize, _: u32) -> i32 {
+        1
+    }
+    unsafe extern "C" fn draw(
+        _: *mut c_void, _: u32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32,
+    ) -> i32 {
+        1
+    }
+    unsafe extern "C" fn destroy(_: *mut c_void, _: u32) {}
+
+    #[test]
+    fn draws_nothing_while_the_game_is_paused() {
+        let _one = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut api: ViseDrawApiV1 = unsafe { std::mem::zeroed() };
+        api.size = std::mem::size_of::<ViseDrawApiV1>() as u32;
+        api.viewport_width = 2560.0;
+        api.viewport_height = 1440.0;
+        api.draw_rect = Some(rect);
+        api.draw_rect_outline = Some(outline);
+        api.create_canvas = Some(create);
+        api.update_canvas = Some(update);
+        api.draw_canvas = Some(draw);
+        api.destroy_canvas = Some(destroy);
+        let frame = || {
+            hud_state().lock().unwrap().anim = 1.0; // slid in
+            DRAWS.store(0, Ordering::Relaxed);
+            unsafe { on_hud(std::ptr::null_mut(), &api) };
+            DRAWS.load(Ordering::Relaxed)
+        };
+
+        SHOW_2D_PHONE.store(true, Ordering::Release);
+        crate::runtime::test_tick();
+        assert!(frame() > 0, "phone out, game running");
+        std::thread::sleep(std::time::Duration::from_millis(600)); // no script tick: paused
+        assert_eq!(frame(), 0, "paused");
+        crate::runtime::test_tick();
+        assert!(frame() > 0, "running again");
+        SHOW_2D_PHONE.store(false, Ordering::Release);
     }
 }

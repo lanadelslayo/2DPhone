@@ -11,7 +11,7 @@
 //!   phone apps align directly onto the 2D phone screen.
 //! - Shows native GTA VI HUD toast notifications on toggle (`F6` default).
 
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,22 @@ const CLOSED_LINGER_TIMEOUT: Duration = Duration::from_millis(1000);
 
 static TOGGLE_VK: AtomicI32 = AtomicI32::new(0x75);
 static PENDING_TOGGLE_NOTIFY: AtomicBool = AtomicBool::new(false);
+
+/// Milliseconds at the last script tick, 0 before the first one.
+static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
+/// Longer than any normal hitch: the game's scripts are paused (map, settings, Photo Studio).
+const TICKS_STOPPED_MS: u64 = 500;
+
+/// No script tick for a while. Backs up `patch::pause_menu_open` for screens it does not cover.
+pub fn ticks_stopped() -> bool {
+    let last = LAST_TICK_MS.load(Ordering::Acquire);
+    last != 0 && capture::now_ms() > last + TICKS_STOPPED_MS
+}
+
+#[cfg(test)]
+pub fn test_tick() {
+    LAST_TICK_MS.store(capture::now_ms(), Ordering::Release);
+}
 
 pub fn set_toggle_key(vk: i32) {
     TOGGLE_VK.store(vk, Ordering::Relaxed);
@@ -176,6 +192,7 @@ fn sync_gameui_phone_rect(st: &mut TickState) {
 /// Per-frame script tick registered via `host->register_tick`.
 pub unsafe extern "C" fn on_tick(_user: *mut std::ffi::c_void, _dt_seconds: f64) {
     let tick_start = Instant::now();
+    LAST_TICK_MS.store(capture::now_ms(), Ordering::Release);
     let Ok(mut guard) = state_slot().try_lock() else {
         return;
     };

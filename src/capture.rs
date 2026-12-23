@@ -8,7 +8,7 @@
 //! screen texture before we copy it out — regardless of hook order.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -24,12 +24,19 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
-use crate::{SHOW_2D_PHONE, log, perf};
+use crate::{SHOW_2D_PHONE, app_screen, log, perf};
 
 pub const PHONE_W: u32 = 512;
 pub const PHONE_H: u32 = 1024;
-const SLOTS: usize = 6;
-const SETTLE_MS: u64 = 32; // ~2 frames for GPU to finish CopyTextureRegion
+const SLOTS: usize = 10; // enough for a GPU five frames behind
+/// The GPU says itself when a copy is done (`ReadbackSlot::landed`). Only where it cannot, a copy
+/// counts as done after this long. A shorter guess shows the buffer's previous picture when the
+/// GPU runs a few frames behind: at 20 fps that is well over 100 ms.
+const SETTLE_MS: u64 = 300;
+/// A copy that has not landed by now was in a command list that never ran.
+const LOST_MS: u64 = 1000;
+/// Frames recorded longer ago than this are not shown any more.
+const FRAME_MAX_AGE_MS: u64 = 1000;
 
 /// Minimum time between phone-screen captures (set from `capture_fps`).
 static CAPTURE_INTERVAL_MS: AtomicU64 = AtomicU64::new(33);
@@ -51,7 +58,22 @@ static ECL_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static SEEN: [AtomicUsize; 32] = [const { AtomicUsize::new(0) }; 32];
 
 static LAST_CAPTURE_MS: AtomicU64 = AtomicU64::new(0);
-static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
+/// The pause menu is up: nothing is captured or drawn, so the last frame stays.
+static PAUSED: AtomicBool = AtomicBool::new(false);
+/// An app shows a screen of its own on the phone in the hand.
+static APP_ON: AtomicBool = AtomicBool::new(false);
+static LAST_APP_MS: AtomicU64 = AtomicU64::new(0);
+/// Home screen frames drawn since the app's screen was last drawn.
+static APP_MISSES: AtomicU32 = AtomicU32::new(0);
+/// Counted in frames, not in time, so a hitch does not look like a closed app.
+const APP_MISSES_MAX: u32 = 8;
+const APP_GONE_MS: u64 = 3000;
+/// After an app closed, frames already on their way to the GPU can still draw its screen.
+static APP_IGNORE_UNTIL: AtomicU64 = AtomicU64::new(0);
+const APP_IGNORE_MS: u64 = 250;
+/// While no app screen is known, look for one this often, for at least one slow frame.
+const APP_PROBE_EVERY_MS: u64 = 300;
+const APP_PROBE_FOR_MS: u64 = 100;
 static CAPTURES: AtomicU64 = AtomicU64::new(0);
 static FRAME_GEN: AtomicU64 = AtomicU64::new(0);
 /// Bumped lock-free on phone open/close so the script tick never blocks on `RING`.
@@ -71,16 +93,53 @@ pub fn set_capture_fps(fps: u32) {
     CAPTURE_INTERVAL_MS.store(1000 / fps, Ordering::Relaxed);
 }
 
-pub fn capture_interval_ms() -> u64 {
-    CAPTURE_INTERVAL_MS.load(Ordering::Relaxed)
-}
-
 pub fn installed() -> bool {
     INSTALLED.load(Ordering::Acquire)
 }
 
 pub fn session_id() -> u64 {
     SESSION_ID.load(Ordering::Acquire)
+}
+
+fn app_on(now: u64) -> bool {
+    if !APP_ON.load(Ordering::Acquire) {
+        return false;
+    }
+    if now > LAST_APP_MS.load(Ordering::Acquire) + APP_GONE_MS {
+        app_closed(now);
+        return false;
+    }
+    true
+}
+
+/// The app's screen was drawn. False when it is only a leftover of an app just closed.
+fn app_drawn(now: u64) -> bool {
+    if now < APP_IGNORE_UNTIL.load(Ordering::Acquire) {
+        return false;
+    }
+    LAST_APP_MS.store(now, Ordering::Release);
+    APP_MISSES.store(0, Ordering::Release);
+    APP_ON.store(true, Ordering::Release);
+    true
+}
+
+/// The home screen was drawn while an app is open: once per frame it is too.
+fn home_drawn(now: u64) {
+    if APP_MISSES.fetch_add(1, Ordering::AcqRel) + 1 >= APP_MISSES_MAX {
+        app_closed(now);
+    }
+}
+
+fn app_closed(now: u64) {
+    APP_IGNORE_UNTIL.store(now + APP_IGNORE_MS, Ordering::Release);
+    APP_ON.store(false, Ordering::Release);
+}
+
+/// Stops capturing while the game is paused.
+pub fn set_paused(paused: bool) {
+    if PAUSED.swap(paused, Ordering::AcqRel) && !paused {
+        LAST_APP_MS.store(now_ms(), Ordering::Release); // the pause does not count
+    }
 }
 
 fn seen(table: usize) -> bool {
@@ -97,7 +156,7 @@ fn mark_seen(table: usize) {
     }
 }
 
-fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
@@ -262,26 +321,101 @@ unsafe extern "system" fn execute(
 }
 
 struct ReadbackSlot {
-    buffer: ID3D12Resource,
+    /// Always there, except in tests.
+    buffer: Option<ID3D12Resource>,
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    /// The buffer, mapped for good: `footprint` first, the GPU's mark at `mark`.
+    map: *const u8,
+    mark: usize,
+    /// The GPU marks this copy when it is done.
+    marked: bool,
     written_ms: u64,
+    /// When the copy was first seen to be done, 0 before.
+    landed_ms: u64,
     seq: u64,
     session: u64,
     read: bool,
 }
 
+impl ReadbackSlot {
+    fn landed(&mut self, now: u64) -> bool {
+        if self.landed_ms == 0 && self.seq != 0 {
+            let done = if self.marked {
+                let mark = unsafe { self.map.add(self.mark).cast::<u32>().read_volatile() };
+                mark == self.seq as u32
+            } else {
+                now >= self.written_ms + SETTLE_MS
+            };
+            if done {
+                self.landed_ms = now;
+            }
+        }
+        self.landed_ms != 0
+    }
+
+    /// The GPU does not write into it any more.
+    fn free(&mut self, now: u64) -> bool {
+        self.seq == 0 || self.landed(now) || now > self.written_ms + LOST_MS
+    }
+}
+
 struct RingState {
     device: usize,
     slots: Vec<ReadbackSlot>,
+    /// The newest frame handed out: an older one never follows it.
+    shown: u64,
+}
+
+impl RingState {
+    /// The newest frame that is ready to be shown, marked as read.
+    fn take_newest(&mut self, now: u64, session: u64) -> Option<usize> {
+        let shown = self.shown;
+        let best = self
+            .slots
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let ready = !s.read
+                    && s.session == session
+                    && s.seq > shown
+                    && now < s.written_ms + FRAME_MAX_AGE_MS
+                    && s.landed(now)
+                    && now > s.landed_ms + 1; // the mark may be seen a moment before the last pixels
+                ready.then_some((i, s.seq))
+            })
+            .max_by_key(|&(_, seq)| seq);
+        let (i, seq) = best?;
+        self.shown = seq;
+        self.slots[i].read = true;
+        Some(i)
+    }
+
+    /// The slot for the next copy: the one used longest ago, if the GPU is done with it.
+    fn next_free(&mut self, now: u64) -> Option<usize> {
+        let mut best: Option<(usize, u64)> = None;
+        for (i, s) in self.slots.iter_mut().enumerate() {
+            if s.free(now) && best.is_none_or(|(_, seq)| s.seq < seq) {
+                best = Some((i, s.seq));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
 }
 
 unsafe impl Send for ReadbackSlot {}
 unsafe impl Send for RingState {}
 
-static RING: Mutex<RingState> = Mutex::new(RingState {
-    device: 0,
-    slots: Vec::new(),
-});
+/// One ring for the phone's own screen, one for an app's own screen. They differ in size and
+/// stay allocated, so no buffer is freed while the GPU may still copy into it.
+const PHONE: usize = 0;
+const APP: usize = 1;
+static RINGS: [Mutex<RingState>; 2] = [const {
+    Mutex::new(RingState {
+        device: 0,
+        slots: Vec::new(),
+        shown: 0,
+    })
+}; 2];
 
 pub fn install() -> Result<(), String> {
     let _guard = LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -387,9 +521,11 @@ pub fn uninstall() {
         std::thread::yield_now();
     }
 
-    if let Ok(mut ring) = RING.lock() {
-        ring.slots.clear();
-        ring.device = 0;
+    for ring in &RINGS {
+        if let Ok(mut ring) = ring.lock() {
+            ring.slots.clear();
+            ring.device = 0;
+        }
     }
 
     if !all_restored || IN_HOOK_COUNT.load(Ordering::Acquire) > 0 {
@@ -443,6 +579,7 @@ unsafe extern "system" fn barrier(
     // Fast path: unloading or phone not on screen -> zero extra work.
     if UNLOADING.load(Ordering::Relaxed)
         || !SHOW_2D_PHONE.load(Ordering::Relaxed)
+        || PAUSED.load(Ordering::Relaxed)
         || groups.is_null()
     {
         unsafe { original(this, count, groups) };
@@ -452,7 +589,10 @@ unsafe extern "system" fn barrier(
     // Throttle before touching TLS, Instant::now(), or COM interfaces.
     let now = now_ms();
     let interval = CAPTURE_INTERVAL_MS.load(Ordering::Relaxed);
-    if now < LAST_CAPTURE_MS.load(Ordering::Relaxed) + interval {
+    let due = now >= LAST_CAPTURE_MS.load(Ordering::Relaxed) + interval;
+    let app_on = app_on(now);
+    let probe = !app_on && now % APP_PROBE_EVERY_MS < APP_PROBE_FOR_MS;
+    if !due && !probe {
         unsafe { original(this, count, groups) };
         return;
     }
@@ -467,6 +607,7 @@ unsafe extern "system" fn barrier(
         D3D12_BARRIER_SYNC,
         D3D12_BARRIER_ACCESS,
         D3D12_BARRIER_LAYOUT,
+        usize,
     )> = None;
 
     let in_readback = IN_READBACK.with(Cell::get);
@@ -508,11 +649,37 @@ unsafe extern "system" fn barrier(
                         }
                         if let Some(tex) = b.pResource.as_ref() {
                             let desc = unsafe { tex.GetDesc() };
+                            // An app that draws a screen of its own (ViceGarage) puts it on the
+                            // phone in the hand; the phone's texture still holds the home screen.
+                            let app = app_screen::is_app_screen(&desc);
+                            if app && to_readable && from_writable {
+                                if !app_drawn(now) {
+                                    continue;
+                                }
+                                if !app_on {
+                                    log::info(&format!(
+                                        "capture: an app shows its own screen ({}x{} fmt={}); showing that",
+                                        desc.Width, desc.Height, desc.Format.0
+                                    ));
+                                }
+                                captured_target = Some((
+                                    tex.clone(),
+                                    b.SyncAfter,
+                                    b.AccessAfter,
+                                    to,
+                                    APP,
+                                ));
+                                break 'outer;
+                            }
                             let phone = is_phone_screen(&desc);
                             if !phone && (!want_log || !is_phone_shaped(&desc)) {
                                 continue;
                             }
-                            let will_cap = phone && to_readable && from_writable;
+                            let drawn = phone && to_readable && from_writable;
+                            if drawn && app_on {
+                                home_drawn(now);
+                            }
+                            let will_cap = drawn && due && !app_on;
                             if want_log {
                                 let n = SESSION_LOGGED.fetch_add(1, Ordering::Relaxed);
                                 if n < SESSION_LOG_MAX {
@@ -528,6 +695,7 @@ unsafe extern "system" fn barrier(
                                     b.SyncAfter,
                                     b.AccessAfter,
                                     to,
+                                    PHONE,
                                 ));
                                 break 'outer;
                             }
@@ -543,11 +711,11 @@ unsafe extern "system" fn barrier(
     // Run original Barrier (includes PandaMart's draw if Phone2D sits on the outside).
     unsafe { original(this, count, groups) };
 
-    if let Some((tex, sync_after, access_after, layout_after)) = captured_target {
+    if let Some((tex, sync_after, access_after, layout_after, kind)) = captured_target {
         let t1 = Instant::now();
         LAST_CAPTURE_MS.store(now_ms(), Ordering::Relaxed);
         IN_READBACK.with(|c| c.set(true));
-        unsafe { record_readback(this, &tex, sync_after, access_after, layout_after, original) };
+        unsafe { record_readback(this, &tex, sync_after, access_after, layout_after, original, kind) };
         IN_READBACK.with(|c| c.set(false));
         perf::CAPTURES.fetch_add(1, Ordering::Relaxed);
         spent += perf::ns_since(t1);
@@ -562,6 +730,7 @@ unsafe fn record_readback(
     access_after: D3D12_BARRIER_ACCESS,
     layout_after: D3D12_BARRIER_LAYOUT,
     original: Barrier,
+    kind: usize,
 ) {
     let Some(gl) = (unsafe { ID3D12GraphicsCommandList::from_raw_borrowed(&list) }) else {
         return;
@@ -573,7 +742,7 @@ unsafe fn record_readback(
     let Some(device) = device else { return };
     let dev_ptr = device.as_raw() as usize;
 
-    let Ok(mut ring) = RING.try_lock() else { return };
+    let Ok(mut ring) = RINGS[kind].try_lock() else { return };
     if ring.slots.is_empty() || ring.device != dev_ptr {
         if !ring.slots.is_empty() {
             log::info("capture: D3D12 device changed; reallocating readback ring");
@@ -594,13 +763,24 @@ unsafe fn record_readback(
                 Some(&mut total),
             );
         }
+        let mark = (total as usize).next_multiple_of(4);
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        let marks = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS3,
+                (&raw mut options).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS3>() as u32,
+            )
+        }
+        .is_ok()
+            && options.WriteBufferImmediateSupportFlags.0 & D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT.0 != 0;
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
             ..Default::default()
         };
         let bd = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: total,
+            Width: mark as u64 + 4,
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
@@ -627,15 +807,23 @@ unsafe fn record_readback(
                 ring.device = 0;
                 return;
             }
-            let Some(buffer) = buffer else {
+            let mut map = std::ptr::null_mut();
+            let mapped = buffer
+                .as_ref()
+                .is_some_and(|b| unsafe { b.Map(0, None, Some(&mut map)) }.is_ok());
+            if !mapped || map.is_null() {
                 ring.slots.clear();
                 ring.device = 0;
                 return;
-            };
+            }
             ring.slots.push(ReadbackSlot {
                 buffer,
                 footprint,
+                map: map.cast(),
+                mark,
+                marked: marks,
                 written_ms: 0,
+                landed_ms: 0,
                 seq: 0,
                 session: 0,
                 read: true,
@@ -643,13 +831,17 @@ unsafe fn record_readback(
         }
         ring.device = dev_ptr;
         log::info(&format!(
-            "capture: allocated {SLOTS} readback buffers ({}x{}, pitch={})",
+            "capture: allocated {SLOTS} readback buffers ({}x{}, pitch={}, the GPU reports finished copies: {marks})",
             footprint.Footprint.Width, footprint.Footprint.Height, footprint.Footprint.RowPitch
         ));
     }
 
-    let idx = NEXT_SLOT.fetch_add(1, Ordering::Relaxed) % ring.slots.len();
+    let Some(idx) = ring.next_free(now_ms()) else {
+        return; // the GPU is far behind: skip this frame rather than write over one in flight
+    };
     let slot = &mut ring.slots[idx];
+    let Some(buffer) = slot.buffer.clone() else { return };
+    let seq = CAPTURES.fetch_add(1, Ordering::Relaxed) + 1;
     let range = D3D12_BARRIER_SUBRESOURCE_RANGE {
         IndexOrFirstMipLevel: 0,
         NumMipLevels: 1,
@@ -696,7 +888,7 @@ unsafe fn record_readback(
         Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: tb },
     };
     let mut dest = D3D12_TEXTURE_COPY_LOCATION {
-        pResource: std::mem::ManuallyDrop::new(Some(slot.buffer.clone())),
+        pResource: std::mem::ManuallyDrop::new(Some(buffer.clone())),
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: slot.footprint },
     };
@@ -710,19 +902,128 @@ unsafe fn record_readback(
         original(list, 1, &group(&to_src));
         gl.CopyTextureRegion(&dest, 0, 0, 0, &src, None);
         original(list, 1, &group(&back));
+        if slot.marked {
+            // Written once everything before it in this list is done.
+            if let Ok(gl2) = gl.cast::<ID3D12GraphicsCommandList2>() {
+                gl2.WriteBufferImmediate(
+                    1,
+                    &D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+                        Dest: buffer.GetGPUVirtualAddress() + slot.mark as u64,
+                        Value: seq as u32,
+                    },
+                    Some(&D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT),
+                );
+            } else {
+                slot.marked = false;
+            }
+        }
         std::mem::ManuallyDrop::drop(&mut to_src.pResource);
         std::mem::ManuallyDrop::drop(&mut back.pResource);
         std::mem::ManuallyDrop::drop(&mut dest.pResource);
         std::mem::ManuallyDrop::drop(&mut src.pResource);
     }
 
-    let seq = CAPTURES.fetch_add(1, Ordering::Relaxed) + 1;
     slot.written_ms = now_ms();
+    slot.landed_ms = 0;
     slot.seq = seq;
     slot.session = SESSION_ID.load(Ordering::Acquire);
     slot.read = false;
-    if seq == 1 {
+    if seq == 1 && kind == PHONE {
         log::info("capture: first 512x1024 phone screen frame captured");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A ring whose "GPU" is this test: `mem[i]` is slot i's buffer, only the mark.
+    fn ring(mem: &mut [u32]) -> RingState {
+        let slots = mem
+            .iter_mut()
+            .map(|m| ReadbackSlot {
+                buffer: None,
+                footprint: Default::default(),
+                map: (m as *mut u32).cast(),
+                mark: 0,
+                marked: true,
+                written_ms: 0,
+                landed_ms: 0,
+                seq: 0,
+                session: 0,
+                read: true,
+            })
+            .collect();
+        RingState { device: 1, slots, shown: 0 }
+    }
+
+    /// 20 fps with the GPU 1 to 5 frames behind, as in the game: every frame shown is one that is
+    /// finished, and never an older one than before.
+    #[test]
+    fn never_shows_unfinished_or_older_frames() {
+        for behind in 1..=5u64 {
+            let mut mem = [0u32; SLOTS];
+            let at = mem.as_mut_ptr();
+            let mut r = ring(&mut mem);
+            let mut flight: Vec<(u64, usize, u64)> = Vec::new(); // done at, slot, seq
+            let (mut seq, mut last, mut shown) = (0u64, 0u64, 0);
+            for now in 1..4000u64 {
+                flight.retain(|&(done, i, n)| {
+                    if now >= done {
+                        unsafe { at.add(i).write_volatile(n as u32) };
+                    }
+                    now < done
+                });
+                if now % 50 == 0 {
+                    if let Some(i) = r.next_free(now) {
+                        assert!(flight.iter().all(|f| f.1 != i), "slot still in use by the GPU");
+                        seq += 1;
+                        let s = &mut r.slots[i];
+                        (s.seq, s.written_ms, s.landed_ms, s.session, s.read) = (seq, now, 0, 7, false);
+                        // Uneven, but the GPU works in order.
+                        let done = (now + behind * 50 + seq * 13 % 40).max(flight.last().map_or(0, |f| f.0));
+                        flight.push((done, i, seq));
+                    }
+                }
+                if now % 16 == 0 {
+                    if let Some(i) = r.take_newest(now, 7) {
+                        let n = r.slots[i].seq;
+                        assert_eq!(unsafe { at.add(i).read_volatile() }, n as u32, "unfinished frame");
+                        assert!(n > last, "went back from {last} to {n}");
+                        (last, shown) = (n, shown + 1);
+                    }
+                }
+            }
+            assert!(shown > 60, "{behind} behind: only {shown} of {seq} shown");
+        }
+    }
+
+    #[test]
+    fn a_lost_copy_frees_its_slot() {
+        let mut mem = [0u32; 1];
+        let mut r = ring(&mut mem);
+        (r.slots[0].seq, r.slots[0].written_ms) = (1, 10);
+        assert_eq!(r.next_free(500), None);
+        assert_eq!(r.next_free(10 + LOST_MS + 1), Some(0));
+    }
+
+    #[test]
+    fn an_app_opens_and_closes() {
+        let _one = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_latest();
+        APP_IGNORE_UNTIL.store(0, Ordering::Release);
+        let now = now_ms();
+        assert!(!app_on(now));
+        assert!(app_drawn(now) && app_on(now + 900), "a hitch does not close it");
+        for _ in 0..APP_MISSES_MAX - 1 {
+            home_drawn(now);
+        }
+        assert!(app_on(now));
+        home_drawn(now);
+        assert!(!app_on(now), "only the home screen is drawn: closed");
+        assert!(!app_drawn(now + 50) && !app_on(now + 50), "a late frame does not open it again");
+        assert!(app_drawn(now + 2 * APP_IGNORE_MS), "opening it again works");
+        clear_latest();
     }
 }
 
@@ -732,6 +1033,7 @@ pub fn clear_latest() {
     SESSION_ID.fetch_add(1, Ordering::AcqRel);
     HAS_CONTENT.store(false, Ordering::Release);
     LAST_CAPTURE_MS.store(0, Ordering::Relaxed);
+    APP_ON.store(false, Ordering::Release);
 }
 
 /// Called when the phone opens: fresh frames and fresh diagnostics for this session.
@@ -757,66 +1059,63 @@ fn is_blank(rgba: &[u8], w: usize, h: usize) -> bool {
     true
 }
 
+/// A new 512x1024 frame for the 2D phone in `out`: the open app's own screen when it has one,
+/// else the phone's. `raw` keeps the last app frame, to skip the work when nothing changed.
+pub fn poll_into(out: &mut Vec<u8>, raw: &mut AppFrame) -> Option<u64> {
+    if !app_on(now_ms()) {
+        let got = poll_ring(PHONE, out);
+        if got.is_some() {
+            raw.shown = false;
+        }
+        return got;
+    }
+    let got = poll_ring(APP, &mut raw.next)?;
+    // An app that has not drawn anything yet: what is shown now stays until it has.
+    if app_screen::is_empty(&raw.next) || (raw.shown && raw.next == raw.last) {
+        return None;
+    }
+    app_screen::to_phone(&raw.next, out, PHONE_W as usize, PHONE_H as usize);
+    std::mem::swap(&mut raw.next, &mut raw.last);
+    raw.shown = true;
+    Some(got)
+}
+
+#[derive(Default)]
+pub struct AppFrame {
+    next: Vec<u8>,
+    last: Vec<u8>,
+    /// `last` is what the 2D phone shows now.
+    shown: bool,
+}
+
+impl AppFrame {
+    /// The 2D phone lost its picture: the next app frame counts as new.
+    pub fn forget(&mut self) {
+        self.shown = false;
+    }
+}
+
 /// Polls settled readback buffers and copies a newer frame into `out` (reusing
 /// its allocation). Non-blocking (`try_lock`) so the DX12 Present thread never
 /// stalls on readback allocation. Returns the new frame generation when updated.
-pub fn poll_into(out: &mut Vec<u8>) -> Option<u64> {
+fn poll_ring(kind: usize, out: &mut Vec<u8>) -> Option<u64> {
     let now = now_ms();
     let session = SESSION_ID.load(Ordering::Acquire);
-    let copied = {
-        let Ok(mut ring) = RING.try_lock() else {
+    let copied: Option<(usize, usize)> = {
+        let Ok(mut ring) = RINGS[kind].try_lock() else {
             return None;
         };
-        let best_idx = ring
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| {
-                !s.read
-                    && s.session == session
-                    && s.written_ms != 0
-                    && now >= s.written_ms + SETTLE_MS
-            })
-            .max_by_key(|(_, s)| s.seq)
-            .map(|(i, _)| i);
-
-        if let Some(i) = best_idx {
-            let best_seq = ring.slots[i].seq;
-            // Mark older unread slots as skipped.
-            for (j, s) in ring.slots.iter_mut().enumerate() {
-                if j != i && !s.read && s.seq <= best_seq {
-                    s.read = true;
-                }
-            }
-            let s = &mut ring.slots[i];
-            s.read = true;
-            let f = s.footprint.Footprint;
-            let mut ptr = std::ptr::null_mut();
-            if unsafe { s.buffer.Map(0, None, Some(&mut ptr)) }.is_ok() && !ptr.is_null() {
-                let (w, h, pitch) = (f.Width as usize, f.Height as usize, f.RowPitch as usize);
-                let row_bytes = w * 4;
-                let total = row_bytes * h;
-                if out.len() != total {
-                    out.resize(total, 0);
-                }
-                let src = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), pitch * h) };
-                if pitch == row_bytes {
-                    out.copy_from_slice(&src[..total]);
-                } else {
-                    for y in 0..h {
-                        out[y * row_bytes..(y + 1) * row_bytes]
-                            .copy_from_slice(&src[y * pitch..y * pitch + row_bytes]);
-                    }
-                }
-                let written_none = D3D12_RANGE { Begin: 0, End: 0 };
-                unsafe { s.buffer.Unmap(0, Some(&written_none)) };
-                Some((w, h))
-            } else {
-                None
-            }
-        } else {
-            None
+        let i = ring.take_newest(now, session)?;
+        let s = &ring.slots[i];
+        let f = s.footprint.Footprint;
+        let (w, h, pitch) = (f.Width as usize, f.Height as usize, f.RowPitch as usize);
+        let row_bytes = w * 4;
+        out.resize(row_bytes * h, 0);
+        let src = unsafe { std::slice::from_raw_parts(s.map, pitch * (h - 1) + row_bytes) };
+        for (row, line) in out.chunks_exact_mut(row_bytes).zip(src.chunks(pitch)) {
+            row.copy_from_slice(&line[..row_bytes]);
         }
+        Some((w, h))
     };
 
     let (w, h) = copied?;

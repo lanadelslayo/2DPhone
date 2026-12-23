@@ -55,6 +55,8 @@ perf_log = false            ; periodic performance counters in Phone2D.log
 - **Offline / story mode only.** Do not use with online clients.
 - **PandaMart (`phonemod-v3.1+` / `v5.2+` / `v7+`) & VISE Phone Folder:** Compatible — Phone2D captures after the original D3D12 `Barrier` call with self-wrap guards for copied command-list vtables, so PandaMart's icon and shop pages appear on the 2D phone regardless of hook order.
 - **Kerosene (`Kerosene.asi`):** Compatible — Phone2D's UI lives inside VISE's `Insert`/`F2` overlay (no conflict with Kerosene's `F4` menu) and respects Kerosene's 1st-person toggle.
+- **ViceGarage app:** Compatible — the app draws its own 690×1206 screen instead of using the phone's texture; Phone2D shows that screen while the app is open.
+- **Pause menu:** The 2D phone hides while the game is paused and comes back afterwards.
 - **Logs:** Check `plugins/Phone2D.log` if the overlay or patches fail to initialize. Signature verification runs before any bytes are patched; if a different game build is detected, Phone2D refuses to patch and logs the mismatch.
 
 ## Building from Source

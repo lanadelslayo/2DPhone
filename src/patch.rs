@@ -334,6 +334,67 @@ pub fn restore() {
     set_enabled(false);
 }
 
+/// True while the game's pause menu is up or closing.
+///
+/// Follows VISE's own check (`pause_visibility_thunk`, MIT): the HUD screen manager's table has
+/// the pause menu under 0x01C46AD2, and its state byte is 1 in play, 2 shown, 3 closing.
+/// Works on any thread; every read is checked first. False on a build this mod does not know.
+pub fn pause_menu_open() -> bool {
+    const MANAGER: usize = 0x0999_ABD8;
+    const PAUSE_MENU: u32 = 0x01C4_6AD2;
+    let state = || -> Option<u8> {
+        let base = *GAME_BASE.get()?;
+        let manager = try_read::<usize>(base + MANAGER)?;
+        let entries = try_read::<usize>(manager.checked_add(0x20)?)?;
+        let count = try_read::<u16>(manager.checked_add(0x28)?)? as usize;
+        if count == 0 || count > 512 {
+            return None;
+        }
+        let mut table = vec![0u8; count * 0x10];
+        if !try_read_bytes(entries, &mut table) {
+            return None;
+        }
+        let entry = table
+            .chunks_exact(0x10)
+            .find(|e| e[..4] == PAUSE_MENU.to_le_bytes())?;
+        let menu = usize::from_le_bytes(entry[8..16].try_into().ok()?);
+        try_read::<u8>(menu.checked_add(0x3A)?)
+    };
+    matches!(state(), Some(2 | 3))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_pause_menu_state() {
+        // A game image with nothing in it but the pointer, and the structures it leads to.
+        let mut image = vec![0u8; 0x0999_ABE0];
+        let mut manager = [0u8; 0x30];
+        let mut table = [0u8; 0x30];
+        let mut menu = [0u8; 0x40];
+        assert!(!pause_menu_open());
+        GAME_BASE.set(image.as_ptr() as usize).unwrap();
+        assert!(!pause_menu_open());
+
+        image[0x0999_ABD8..].copy_from_slice(&(manager.as_ptr() as usize).to_le_bytes());
+        manager[0x20..0x28].copy_from_slice(&(table.as_ptr() as usize).to_le_bytes());
+        manager[0x28..0x2A].copy_from_slice(&3u16.to_le_bytes());
+        table[0x10..0x14].copy_from_slice(&0x01C4_6AD2u32.to_le_bytes());
+        table[0x18..0x20].copy_from_slice(&(menu.as_ptr() as usize).to_le_bytes());
+        for (state, open) in [(0u8, false), (1, false), (2, true), (3, true), (1, false)] {
+            unsafe { std::ptr::write_volatile(&mut menu[0x3A], state) };
+            std::hint::black_box((&image, &manager, &table, &menu));
+            assert_eq!(pause_menu_open(), open, "state {state}");
+        }
+        // A bad pointer is refused, not followed.
+        table[0x18..0x20].copy_from_slice(&0x10usize.to_le_bytes());
+        std::hint::black_box(&table);
+        assert!(!pause_menu_open());
+    }
+}
+
 /// Read-only diagnostic summary of `camManager` (`ms_DominantDirector`, `ms_RenderedCamera`)
 /// and `camGameplayDirector` for logging camera state transitions in `Phone2D.log`.
 pub fn debug_camera_summary() -> String {

@@ -15,6 +15,7 @@
 //!   and syncs `vise.gameui.phone.screen_rect` so VISE custom phone apps align to
 //!   the 2D phone.
 
+mod app_screen;
 mod capture;
 mod config;
 mod hud;
@@ -43,6 +44,10 @@ use crate::vise_abi::{
 
 pub static SHOW_2D_PHONE: AtomicBool = AtomicBool::new(false);
 pub static USER_ENABLED: AtomicBool = AtomicBool::new(true);
+/// Tests that touch the shared state above run one at a time.
+#[cfg(test)]
+pub static TEST_LOCK: Mutex<()> = Mutex::new(());
+
 static MODULE_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 

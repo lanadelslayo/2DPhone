@@ -1,7 +1,7 @@
 //! GPU-rendered 2D smartphone HUD & live in-game settings panel via VISE's
 //! DX12 ImGui overlay.
 //!
-//! - On VISE v0.9.0+ (ABI 1.10), renders the smartphone bezel and streams the
+//! - On VISE v0.9.x (ABI 1.10), renders the smartphone bezel and streams the
 //!   512x1024 phone screen directly through the public `vise_draw_api_v1` C ABI
 //!   (`create_canvas` / `update_canvas` / `draw_canvas` / `destroy_canvas`),
 //!   falling back seamlessly to `ViseUiDrawBridge` on VISE v0.6.2..v0.8.x hosts.
@@ -18,9 +18,9 @@ use crate::capture::{self, PHONE_H, PHONE_W};
 use crate::config::{self, Config};
 use crate::vise_abi::{
     self, DrawApiPtr, FnCreateCanvas, FnDestroyCanvas, FnDrawCanvas, FnDrawRect,
-    FnDrawRectOutline, FnUpdateCanvas, ViseDrawApiV1,
+    FnDrawRectOutline, FnUpdateCanvas, VISE_TEXT_ALIGN_CENTER, ViseDrawApiV1, ViseStrView,
 };
-use crate::{SHOW_2D_PHONE, USER_ENABLED, log, patch, perf};
+use crate::{SHOW_2D_PHONE, USER_ENABLED, keys, log, patch, pause_page, perf};
 
 static OVERLAY_READY: AtomicBool = AtomicBool::new(false);
 static USING_ABI_1_10: AtomicBool = AtomicBool::new(false);
@@ -218,6 +218,8 @@ pub unsafe extern "C" fn on_hud(_user: *mut c_void, draw_raw: *const ViseDrawApi
         crate::notify_bg();
     }
 
+    pause_page::frame(draw);
+
     let t0 = Instant::now();
     let Ok(mut st) = hud_state().try_lock() else {
         return;
@@ -285,8 +287,10 @@ pub unsafe extern "C" fn on_hud(_user: *mut c_void, draw_raw: *const ViseDrawApi
 
     let has_content = capture::installed() && capture::has_content();
     let want = eligible && has_content;
+    // Beside our page in the pause menu, so its size and place can be seen while they are set.
+    let preview = pause_page::is_up() && USER_ENABLED.load(Ordering::Relaxed);
     let speed = 5.5f32; // ~180 ms slide animation
-    if want {
+    if want || preview {
         st.anim = (st.anim + dt * speed).min(1.0);
     } else {
         st.anim = (st.anim - dt * speed).max(0.0);
@@ -454,6 +458,24 @@ pub unsafe extern "C" fn on_hud(_user: *mut c_void, draw_raw: *const ViseDrawApi
             }
         }
 
+        if preview && !st.has_frame {
+            if let Some(text) = draw.draw_text_px() {
+                text(
+                    backend.ctx,
+                    scr_x + scr_w * 0.5,
+                    scr_y + scr_h * 0.47,
+                    ViseStrView::from_str("Phone2D"),
+                    (scr_w * 0.11).round(),
+                    1,
+                    0.60,
+                    0.64,
+                    0.70,
+                    1.0,
+                    VISE_TEXT_ALIGN_CENTER,
+                );
+            }
+        }
+
         // Crisp inner glass edge highlight.
         outline(
             backend.ctx,
@@ -514,7 +536,7 @@ pub unsafe extern "C" fn on_ui(_user: *mut c_void) {
     let mut cap_fps_i = cfg.capture_fps as i32;
 
     let status = format!(
-        "v{} | HUD: {} | Capture: {} | 3P Patch: {} | Hotkey: {:#X}",
+        "v{} | HUD: {} | Capture: {} | 3P Patch: {} | Hotkey: {}",
         env!("CARGO_PKG_VERSION"),
         if !overlay_ready() {
             "waiting"
@@ -525,7 +547,7 @@ pub unsafe extern "C" fn on_ui(_user: *mut c_void) {
         },
         if capture::installed() { "D3D12 active" } else { "waiting" },
         if patch::is_active() { "ON" } else { "OFF" },
-        cfg.toggle_key,
+        keys::name(config::toggle_vk(cfg.toggle_key)),
     );
 
     unsafe {
@@ -607,19 +629,17 @@ pub unsafe extern "C" fn on_ui(_user: *mut c_void) {
         }
 
         if changed {
-            config::update(cfg);
+            config::change(|c| *c = cfg);
         }
 
         if button(bridge.ctx, c"Save to Phone2D.ini##Phone2D".as_ptr()) != 0 {
-            if let Err(e) = config::save() {
-                log::warn(&format!("config: save failed: {e}"));
-            }
+            config::save_all();
         }
         same_line(bridge.ctx);
         if button(bridge.ctx, c"Reset Defaults##Phone2D".as_ptr()) != 0 {
             let def = Config::default();
             USER_ENABLED.store(def.enabled, Ordering::Relaxed);
-            config::update(def);
+            config::change(|c| *c = def);
         }
         sep(bridge.ctx);
     }

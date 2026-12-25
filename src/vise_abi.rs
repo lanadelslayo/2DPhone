@@ -1,7 +1,8 @@
-//! Native C ABI bindings for VISE v0.6.2..v0.9.0+ (ABI 1.2..1.10),
+//! Native C ABI bindings for VISE v0.6.2..v0.9.10 (ABI 1.2..1.10),
 //! `ViseUiDrawBridge`, and `vise_gameui_api_v1` (prefix through `phone_set_screen_rect`).
 //!
-//! Verified directly against `letilav0/VISE` tag `v0.9.0`:
+//! Verified directly against `letilav0/VISE` tags `v0.9.0` and `v0.9.10` (what 0.9.10 added to these
+//! structs is all at their ends, after the parts used here):
 //! - `sdk/include/vise.h` (ABI 1.10)
 //! - `core/include/vise/core_runtime.h`
 //! - `core/include/vise/dx12_imgui_overlay.hpp`
@@ -38,6 +39,10 @@ pub const VISE_GRADIENT_HORIZONTAL: i32 = 0;
 pub const VISE_GRADIENT_VERTICAL: i32 = 1;
 
 pub const VISE_GAMEUI_NOTICE_TOAST: i32 = 1;
+
+pub const VISE_TEXT_ALIGN_LEFT: i32 = 0;
+pub const VISE_TEXT_ALIGN_CENTER: i32 = 1;
+pub const VISE_TEXT_ALIGN_RIGHT: i32 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -103,6 +108,21 @@ pub type FnDrawRectGradient = unsafe extern "C" fn(
     f32,
     i32,
 );
+pub type FnDrawTextPx = unsafe extern "C" fn(
+    *mut c_void,
+    f32,
+    f32,
+    ViseStrView,
+    f32,
+    i32,
+    f32,
+    f32,
+    f32,
+    f32,
+    i32,
+);
+pub type FnMeasureTextPx =
+    unsafe extern "C" fn(*mut c_void, ViseStrView, f32, i32, *mut f32, *mut f32);
 pub type FnCreateCanvas = unsafe extern "C" fn(*mut c_void, u32, u32) -> u32;
 pub type FnUpdateCanvas = unsafe extern "C" fn(*mut c_void, u32, *const u8, usize, u32) -> i32;
 pub type FnDrawCanvas =
@@ -133,24 +153,8 @@ pub struct ViseDrawApiV1 {
     >,
 
     // ABI 1.8 (80 bytes)
-    pub draw_text_px: Option<
-        unsafe extern "C" fn(
-            *mut c_void,
-            f32,
-            f32,
-            ViseStrView,
-            f32,
-            i32,
-            f32,
-            f32,
-            f32,
-            f32,
-            i32,
-        ),
-    >,
-    pub measure_text_px: Option<
-        unsafe extern "C" fn(*mut c_void, ViseStrView, f32, i32, *mut f32, *mut f32),
-    >,
+    pub draw_text_px: Option<FnDrawTextPx>,
+    pub measure_text_px: Option<FnMeasureTextPx>,
 
     // ABI 1.10 (136 bytes)
     pub draw_rect_gradient: Option<FnDrawRectGradient>,
@@ -205,6 +209,27 @@ impl DrawApiPtr {
 
     pub fn draw_rect_outline(self) -> Option<FnDrawRectOutline> {
         unsafe { addr_of!((*self.ptr).draw_rect_outline).read() }
+    }
+
+    pub fn draw_text_px(self) -> Option<FnDrawTextPx> {
+        if self.size < DRAW_API_1_8_SIZE {
+            return None;
+        }
+        unsafe { addr_of!((*self.ptr).draw_text_px).read() }
+    }
+
+    pub fn measure_text_px(self) -> Option<FnMeasureTextPx> {
+        if self.size < DRAW_API_1_8_SIZE {
+            return None;
+        }
+        unsafe { addr_of!((*self.ptr).measure_text_px).read() }
+    }
+
+    pub fn draw_rect_gradient(self) -> Option<FnDrawRectGradient> {
+        if self.size < DRAW_API_1_10_SIZE {
+            return None;
+        }
+        unsafe { addr_of!((*self.ptr).draw_rect_gradient).read() }
     }
 
     pub fn has_canvas_abi_1_10(self) -> bool {
@@ -310,6 +335,54 @@ pub type ViseUiFn = unsafe extern "C" fn(*mut c_void);
 pub type ViseHudFn = unsafe extern "C" fn(*mut c_void, *const ViseDrawApiV1);
 pub type ViseKeyFn = unsafe extern "C" fn(*mut c_void, u32, i32, u32);
 
+/// Something pressed in the pause menu while a plugin's page is up (`vise_pause_command_v1`).
+#[repr(C)]
+pub struct VisePauseCommandV1 {
+    pub size: u32,
+    pub kind: u32,
+    pub event_rva: u64,
+    pub router: *mut c_void,
+    pub event: *mut c_void,
+}
+
+pub type VisePauseSelectFn = unsafe extern "C" fn(*mut c_void, ViseHandle) -> i32;
+pub type VisePauseCommandFn =
+    unsafe extern "C" fn(*mut c_void, ViseHandle, *const VisePauseCommandV1) -> i32;
+
+/// An entry in the pause menu's "VISE Plugins" list (`vise_pause_entry_desc_v1`).
+#[repr(C)]
+pub struct VisePauseEntryDescV1 {
+    size: u32,
+    flags: u32,
+    label: ViseStrView,
+    on_select: VisePauseSelectFn,
+    on_command: Option<VisePauseCommandFn>,
+    user: *mut c_void,
+    icon_kind: u32,
+    icon_index: u32,
+    icon_key: u64,
+}
+
+impl VisePauseEntryDescV1 {
+    pub fn new(
+        label: &'static str,
+        on_select: VisePauseSelectFn,
+        on_command: VisePauseCommandFn,
+    ) -> Self {
+        Self {
+            size: size_of::<Self>() as u32,
+            flags: 0,
+            label: ViseStrView::from_str(label),
+            on_select,
+            on_command: Some(on_command),
+            user: std::ptr::null_mut(),
+            icon_kind: 0,
+            icon_index: 0,
+            icon_key: 0,
+        }
+    }
+}
+
 #[repr(C)]
 pub struct ViseHostApiV1 {
     pub size: u32,
@@ -365,10 +438,12 @@ pub struct ViseHostApiV1 {
     pub unregister_key: Option<unsafe extern "C" fn(*mut c_void, ViseHandle) -> i32>,
 
     // ABI 1.5
-    pub register_pause_entry: *const c_void,
-    pub unregister_pause_entry: *const c_void,
-    pub set_pause_page_active: *const c_void,
-    pub return_to_pause_entry: *const c_void,
+    pub register_pause_entry: Option<
+        unsafe extern "C" fn(*mut c_void, *const VisePauseEntryDescV1, *mut ViseHandle) -> i32,
+    >,
+    pub unregister_pause_entry: Option<unsafe extern "C" fn(*mut c_void, ViseHandle) -> i32>,
+    pub set_pause_page_active: Option<unsafe extern "C" fn(*mut c_void, ViseHandle, i32) -> i32>,
+    pub return_to_pause_entry: Option<unsafe extern "C" fn(*mut c_void, ViseHandle) -> i32>,
 
     // ABI 1.6
     pub register_hook: *const c_void,
@@ -503,7 +578,7 @@ pub struct ViseGameUiApiPrefix {
 unsafe impl Send for ViseGameUiApiPrefix {}
 unsafe impl Sync for ViseGameUiApiPrefix {}
 
-// Compile-time ABI layout assertions verified against VISE v0.9.0 C headers.
+// Compile-time ABI layout assertions verified against VISE v0.9.0 and v0.9.10 C headers.
 const _: () = {
     assert!(size_of::<ViseStrView>() == 16);
     assert!(size_of::<ViseHandle>() == 8);
@@ -520,7 +595,10 @@ const _: () = {
     assert!(offset_of!(ViseHostApiV1, resolve_native_name) + 8 == 88);
     assert!(offset_of!(ViseHostApiV1, target_image) + 8 == 104);
     assert!(offset_of!(ViseHostApiV1, unregister_key) + 8 == 184);
+    assert!(offset_of!(ViseHostApiV1, return_to_pause_entry) + 8 == 216);
     assert!(offset_of!(ViseHostApiV1, unregister_hook) + 8 == 232);
+    assert!(size_of::<VisePauseEntryDescV1>() == 64);
+    assert!(size_of::<VisePauseCommandV1>() == 32);
     assert!(size_of::<ViseHostApiV1>() == 240);
     assert!(offset_of!(ViseUiDrawBridge, create_canvas) == 176);
     assert!(offset_of!(ViseUiDrawBridge, draw_rect_outline) == 232);
@@ -533,6 +611,8 @@ const _: () = {
 
 pub const HOST_ABI_1_2_SIZE: u32 = (offset_of!(ViseHostApiV1, target_image) + 8) as u32;
 pub const HOST_ABI_1_4_SIZE: u32 = (offset_of!(ViseHostApiV1, unregister_key) + 8) as u32;
+pub const HOST_ABI_1_5_SIZE: u32 =
+    (offset_of!(ViseHostApiV1, return_to_pause_entry) + 8) as u32;
 
 /// Thread-safe handle to the host API pointer valid between `vise_plugin_init`
 /// and `vise_plugin_shutdown`. Always uses size-checked raw reads so older
@@ -570,6 +650,14 @@ impl HostPtr {
     pub fn supports_abi_1_4(self) -> bool {
         self.header()
             .is_some_and(|(size, _, minor, _)| minor >= 4 && size >= HOST_ABI_1_4_SIZE)
+    }
+
+    /// Pause menu entries, and the drawing a page there takes (gradients, text by pixel size).
+    pub fn supports_pause_page(self) -> bool {
+        self.header()
+            .is_some_and(|(size, _, minor, _)| minor >= 10 && size >= HOST_ABI_1_5_SIZE)
+            && self.has_capability("pause_menu")
+            && self.has_capability("overlay_draw")
     }
 
     pub fn log_info(self, msg: &str) {
@@ -698,6 +786,44 @@ impl HostPtr {
         unsafe {
             if let Some(f) = addr_of!((*self.0).unregister_key).read() {
                 let _ = f(self.ctx(), handle);
+            }
+        }
+    }
+
+    /// Only on hosts where `supports_pause_page` is true, like the three below.
+    pub fn register_pause_entry(self, desc: &VisePauseEntryDescV1) -> Result<ViseHandle, i32> {
+        let mut handle = ViseHandle::default();
+        unsafe {
+            let Some(reg) = addr_of!((*self.0).register_pause_entry).read() else {
+                return Err(VISE_ERR_NOT_SUPPORTED);
+            };
+            let rc = reg(self.ctx(), desc, &mut handle);
+            if rc == VISE_OK { Ok(handle) } else { Err(rc) }
+        }
+    }
+
+    pub fn unregister_pause_entry(self, entry: ViseHandle) {
+        unsafe {
+            if let Some(f) = addr_of!((*self.0).unregister_pause_entry).read() {
+                let _ = f(self.ctx(), entry);
+            }
+        }
+    }
+
+    /// Says that the entry's own page is up, so the game's menu gets no presses.
+    pub fn set_pause_page_active(self, entry: ViseHandle, up: bool) -> i32 {
+        unsafe {
+            addr_of!((*self.0).set_pause_page_active)
+                .read()
+                .map_or(VISE_ERR_NOT_SUPPORTED, |f| f(self.ctx(), entry, i32::from(up)))
+        }
+    }
+
+    /// Closes the page and goes back to the list, at this entry.
+    pub fn return_to_pause_entry(self, entry: ViseHandle) {
+        unsafe {
+            if let Some(f) = addr_of!((*self.0).return_to_pause_entry).read() {
+                let _ = f(self.ctx(), entry);
             }
         }
     }
@@ -834,6 +960,19 @@ pub fn show_toast(title: &str, body: &str) {
             &mut out_id,
         );
     }
+}
+
+/// Whether the phone's home screen is there, as VISE sees it: from just before the phone comes
+/// out until the player puts it away. `None` where VISE does not tell.
+pub fn phone_home_open() -> Option<bool> {
+    let api = gameui_api()?;
+    let min_sz = (offset_of!(ViseGameUiApiPrefix, phone_is_open) + 8) as u32;
+    if api.size < min_sz {
+        return None;
+    }
+    let f = api.phone_is_open?;
+    let mut open = 0i32;
+    (unsafe { f(api.ctx, &mut open) } == VISE_OK).then_some(open != 0)
 }
 
 pub fn phone_screen_rect() -> Option<[f32; 4]> {

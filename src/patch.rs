@@ -13,7 +13,7 @@
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering};
 
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
@@ -99,7 +99,7 @@ struct PatchSite {
 }
 
 /// Verified against GTA VI 1.0.2.1 (`ImageBase = 0x140000000`).
-const SITES: [PatchSite; 4] = [
+const SITES: [PatchSite; 5] = [
     // 1. IsFirstPersonPhoneState (`0x140551FA0`):
     //    `return state == 9 || state == 10 || state == 30 || state == 31;`
     //    Called by all 43 first-person phone camera / blackboard / fade-to-black /
@@ -154,14 +154,48 @@ const SITES: [PatchSite; 4] = [
         patch_off: 10, // RVA 0x03066832: jnz +0x6f -> jmp +0x6f
         patch: &[0xEB],
     },
+    // 5. PhoneCarShot (`0x1443F71A0`, the camera data's "ped's phone is in state X" check):
+    //    The follow camera of a vehicle has a camera sequence of its own for taking out the
+    //    phone, whose condition is data: (state 9 or 10 or any) while task 0x14B runs, in a
+    //    vehicle. It cuts to a fixed view for about 0.85 s when the phone opens, and leaves
+    //    a pitch override behind when the phone is put away. Those three checks are the only
+    //    ones of all that are loaded that ask for task 0x14B (byte `+0x1B`), so failing that
+    //    question alone turns off this sequence and nothing else.
+    PatchSite {
+        name: "PhoneCarShot",
+        sig_rva: 0x043F_725C,
+        sig: [
+            0xE8, 0xDF, 0x77, 0xB4, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x9C, 0x83, 0x7E, 0x14, 0xFF,
+        ],
+        patch_off: 8, // RVA 0x043F7264: je -0x64 (false) -> jmp -0x64
+        patch: &[0xEB],
+    },
 ];
 
 static GAME_BASE: OnceLock<usize> = OnceLock::new();
-static APPLIED: AtomicBool = AtomicBool::new(false);
+/// Bit `i` set = `SITES[i]` currently patched.
+static APPLIED: AtomicU8 = AtomicU8::new(0);
 static PATCH_LOCK: Mutex<()> = Mutex::new(());
 
+/// Every site enabled.
+pub const ALL_SITES: u8 = (1 << SITES.len()) - 1;
+
 pub fn is_active() -> bool {
+    APPLIED.load(Ordering::Acquire) != 0
+}
+
+pub fn applied_mask() -> u8 {
     APPLIED.load(Ordering::Acquire)
+}
+
+fn mask_names(mask: u8) -> String {
+    let names: Vec<&str> = SITES
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| mask & (1 << i) != 0)
+        .map(|(_, s)| s.name)
+        .collect();
+    if names.is_empty() { "none".into() } else { names.join("+") }
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
@@ -217,20 +251,17 @@ pub fn init(game_base: usize, image_size: usize) -> Result<(), String> {
         }
     }
 
+    // Normalize anything left patched (e.g. by a crashed previous generation)
+    // back to vanilla bytes; the tick re-applies the wanted mask.
     let patched_count = already_patched.iter().filter(|&&b| b).count();
-    if patched_count == SITES.len() {
-        APPLIED.store(true, Ordering::Release);
-    } else if patched_count > 0 {
-        // Normalize any partial state back to vanilla bytes before enabling.
-        for (i, site) in SITES.iter().enumerate() {
-            if already_patched[i] {
-                let addr = game_base + site.sig_rva + site.patch_off;
-                let orig = &site.sig[site.patch_off..site.patch_off + site.patch.len()];
-                let _ = unsafe { write_code_atomic(addr, orig) };
-            }
+    for (i, site) in SITES.iter().enumerate() {
+        if already_patched[i] {
+            let addr = game_base + site.sig_rva + site.patch_off;
+            let orig = &site.sig[site.patch_off..site.patch_off + site.patch.len()];
+            let _ = unsafe { write_code_atomic(addr, orig) };
         }
-        APPLIED.store(false, Ordering::Release);
     }
+    APPLIED.store(0, Ordering::Release);
 
     let _ = GAME_BASE.set(game_base);
     log::info(&format!(
@@ -286,52 +317,129 @@ unsafe fn write_code_atomic(addr: usize, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Enables or disables (restores original bytes) the 3rd-person phone camera
-/// patches. Safe to call every frame; only acquires the lock and touches memory
-/// on state change, rolling back partial updates on error.
-pub fn set_enabled(enable: bool) {
-    if APPLIED.load(Ordering::Acquire) == enable {
+/// Patches exactly the sites in `mask` (bit `i` = `SITES[i]`) and restores the
+/// original bytes of every other site. Safe to call every frame; only takes the
+/// lock and touches code on change. A site that fails to write keeps its old state.
+pub fn set_mask(mask: u8) {
+    let mask = mask & ALL_SITES;
+    if APPLIED.load(Ordering::Acquire) == mask {
         return;
     }
     let _guard = PATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(&base) = GAME_BASE.get() else {
         return;
     };
-    if APPLIED.load(Ordering::Acquire) == enable {
+    let cur = APPLIED.load(Ordering::Acquire);
+    if cur == mask {
         return;
     }
 
-    for (idx, site) in SITES.iter().enumerate() {
+    let mut now = cur;
+    for (i, site) in SITES.iter().enumerate() {
+        let bit = 1u8 << i;
+        let want = mask & bit != 0;
+        if (cur & bit != 0) == want {
+            continue;
+        }
         let addr = base + site.sig_rva + site.patch_off;
-        let bytes: &[u8] = if enable {
+        let bytes: &[u8] = if want {
             site.patch
         } else {
             &site.sig[site.patch_off..site.patch_off + site.patch.len()]
         };
-        if let Err(e) = unsafe { write_code_atomic(addr, bytes) } {
-            log::warn(&format!("patch: failed to update {}: {e}; rolling back", site.name));
-            for prev in &SITES[..idx] {
-                let paddr = base + prev.sig_rva + prev.patch_off;
-                let rollback: &[u8] = if enable {
-                    &prev.sig[prev.patch_off..prev.patch_off + prev.patch.len()]
-                } else {
-                    prev.patch
-                };
-                let _ = unsafe { write_code_atomic(paddr, rollback) };
-            }
-            return;
+        match unsafe { write_code_atomic(addr, bytes) } {
+            Ok(()) => now = if want { now | bit } else { now & !bit },
+            Err(e) => log::warn(&format!("patch: failed to update {}: {e}", site.name)),
         }
     }
 
-    APPLIED.store(enable, Ordering::Release);
+    APPLIED.store(now, Ordering::Release);
     log::info(&format!(
-        "patch: native 3P phone camera bypass -> {}",
-        if enable { "ACTIVE" } else { "RESTORED (vanilla 1P)" }
+        "patch: 3P phone camera sites -> {:#x} [{}]",
+        now,
+        mask_names(now)
     ));
 }
 
 pub fn restore() {
-    set_enabled(false);
+    set_mask(0);
+}
+
+/// GTA VI 1.0.2.1 gameplay director pointer (`camGameplayDirector`), its active
+/// gameplay camera at `+0x910`, and the two pitch-hold flags the in-vehicle phone
+/// sets on that camera (`+0x1454`, `+0x14B4`; 1 = held, 0 = free).
+const GP_DIRECTOR_RVA: usize = 0x099F_ECE8;
+const GP_DIRECTOR_CAM: usize = 0x910;
+const CAM_PITCH_HOLD_FLAGS: [usize; 2] = [0x1454, 0x14B4];
+
+fn is_writable_range(addr: usize, len: usize) -> bool {
+    if addr < 0x10000 || len == 0 {
+        return false;
+    }
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { zeroed() };
+    let got = unsafe {
+        VirtualQuery(
+            addr as *const c_void,
+            &mut mbi,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    got != 0
+        && mbi.State == MEM_COMMIT
+        && (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0
+        && matches!(mbi.Protect & 0xFF, PAGE_READWRITE | PAGE_EXECUTE_READWRITE)
+        && (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize) >= addr.saturating_add(len)
+}
+
+/// The active gameplay camera, if the director chain is readable.
+fn gameplay_cam() -> Option<usize> {
+    let &base = GAME_BASE.get()?;
+    let dir = try_read::<usize>(base + GP_DIRECTOR_RVA)?;
+    if dir < 0x10000 {
+        return None;
+    }
+    let cam = try_read::<usize>(dir + GP_DIRECTOR_CAM)?;
+    (cam >= 0x10000).then_some(cam)
+}
+
+/// Both hold flags, or `None` if unreadable or either is not 0/1 (unknown layout).
+fn pitch_hold_flags(cam: usize) -> Option<[u32; 2]> {
+    let mut out = [0u32; 2];
+    for (slot, off) in out.iter_mut().zip(CAM_PITCH_HOLD_FLAGS) {
+        *slot = try_read::<u32>(cam + off)?;
+        if *slot > 1 {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Read-only, VirtualQuery-guarded check of the follow camera's phone pitch hold.
+/// Returns `None` if the chain is unreadable or a flag holds anything but 0/1.
+pub fn gameplay_cam_pitch_held() -> Option<bool> {
+    let cam = gameplay_cam()?;
+    Some(pitch_hold_flags(cam)?.contains(&1))
+}
+
+/// Release the phone pitch hold in place: clear whichever hold flag is 1, leaving the
+/// camera's current pitch alone (unlike `_RESET_GAMEPLAY_CAM_PITCH`, which levels it).
+/// Game thread only. Returns `Some(true)` if a flag was cleared, `None` if the camera
+/// layout could not be verified or the memory is not writable.
+pub fn release_gameplay_cam_pitch_hold() -> Option<bool> {
+    let cam = gameplay_cam()?;
+    let flags = pitch_hold_flags(cam)?;
+    let mut cleared = false;
+    for (val, off) in flags.into_iter().zip(CAM_PITCH_HOLD_FLAGS) {
+        if val == 1 {
+            let addr = cam + off;
+            if !is_writable_range(addr, 4) {
+                return None;
+            }
+            unsafe { std::ptr::write_volatile(addr as *mut u32, 0) };
+            cleared = true;
+        }
+    }
+    Some(cleared)
 }
 
 /// Read-only diagnostic summary of `camManager` (`ms_DominantDirector`, `ms_RenderedCamera`)

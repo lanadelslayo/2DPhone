@@ -1,4 +1,4 @@
-//! Phone2D — GTA V-style 2D 3rd-person phone HUD for GTA VI (native VISE v0.9.0+ `.asi` plugin).
+//! Phone2D — GTA V-style 2D 3rd-person phone HUD for GTA VI (native VISE v0.9.10 `.asi` plugin).
 //!
 //! - Native VISE C ABI plugin (`vise_plugin_init` / `vise_plugin_shutdown`, ABI 1.2..1.10):
 //!   runs directly on VISE's game-frame script tick (`register_tick`) with zero
@@ -14,12 +14,16 @@
 //!   (`register_ui`), native GTA VI HUD toast notifications (`vise_gameui_api_v1`),
 //!   and syncs `vise.gameui.phone.screen_rect` so VISE custom phone apps align to
 //!   the 2D phone.
+//! - Adds a **Phone2D** page to the pause menu's VISE Plugins list (`pause_page.rs`, VISE v0.9.8+).
 
 mod capture;
 mod config;
 mod hud;
+mod keys;
 mod log;
+mod pads;
 mod patch;
+mod pause_page;
 mod perf;
 mod runtime;
 mod vise_abi;
@@ -115,7 +119,7 @@ fn resolve_plugin_dir(module: usize) -> PathBuf {
 ///    probing D3D12 (respects VISE v0.9.0's `overlay_defer_until_ready` to avoid
 ///    NVIDIA boot shader-compile deadlocks and ensures clean `ExecuteCommandLists`
 ///    hook stacking for hot-reload).
-/// 2. Polls `Phone2D.ini` every 500 ms off the game script thread.
+/// 2. Polls `Phone2D.ini` every 500 ms, and writes settings to it, off the game and render threads.
 /// 3. Wakes immediately via `Condvar` and exits cleanly on `vise_plugin_shutdown`.
 fn spawn_bg_worker(has_hud: bool) -> Option<JoinHandle<()>> {
     std::thread::Builder::new()
@@ -134,6 +138,7 @@ fn spawn_bg_worker(has_hud: bool) -> Option<JoinHandle<()>> {
                     return;
                 }
 
+                config::write_pending();
                 let _ = config::poll_reload();
 
                 if !capture_done && hud::overlay_ready() && Instant::now() >= next_capture_try {
@@ -210,7 +215,7 @@ pub unsafe extern "C" fn vise_plugin_init(
     USER_ENABLED.store(cfg.enabled, Ordering::Relaxed);
 
     log::info(&format!(
-        "Phone2D v{} (native VISE ABI {abi_major}.{abi_minor}) loaded from {} (enabled={}, keep_3p={}, scale={:.2}, margin=({},{}), capture_fps={}, toggle_vk={:#x})",
+        "Phone2D v{} (native VISE ABI {abi_major}.{abi_minor}) loaded from {} (enabled={}, keep_3p={}, scale={:.2}, margin=({},{}), capture_fps={}, toggle_key={})",
         env!("CARGO_PKG_VERSION"),
         dir.display(),
         cfg.enabled,
@@ -219,8 +224,12 @@ pub unsafe extern "C" fn vise_plugin_init(
         cfg.margin_right,
         cfg.margin_bottom,
         cfg.capture_fps,
-        cfg.toggle_key,
+        keys::name(config::toggle_vk(cfg.toggle_key)),
     ));
+
+    if config::launcher_uses(cfg.toggle_key) {
+        log::warn("toggle_key: this launcher uses F6 to let go of the mouse, so the camera stops following it when F6 turns Phone2D on or off. `toggle_key = Auto` picks a free key.");
+    }
 
     runtime::init(host_ptr);
 
@@ -260,6 +269,11 @@ pub unsafe extern "C" fn vise_plugin_init(
         }
     }
 
+    // Drawn by the HUD callback, so there is no page without it.
+    if hud_handle.is_valid() {
+        pause_page::register(host_ptr);
+    }
+
     let bg_thread = spawn_bg_worker(hud_handle.is_valid());
 
     *slot = Some(Session {
@@ -273,11 +287,11 @@ pub unsafe extern "C" fn vise_plugin_init(
     drop(slot);
 
     host_ptr.log_info(&format!(
-        "Phone2D v{} ready (ABI {abi_major}.{abi_minor}, DX12 overlay={}, UI tab={}, hotkey={:#X})",
+        "Phone2D v{} ready (ABI {abi_major}.{abi_minor}, DX12 overlay={}, UI tab={}, hotkey={})",
         env!("CARGO_PKG_VERSION"),
         hud_handle.is_valid(),
         ui_handle.is_valid(),
-        cfg.toggle_key,
+        keys::name(config::toggle_vk(cfg.toggle_key)),
     ));
 
     VISE_OK
@@ -297,6 +311,7 @@ pub unsafe extern "C" fn vise_plugin_shutdown(host: *const ViseHostApiV1) {
     let Some(mut s) = session else { return };
 
     // 1. Unregister VISE callbacks first so no callbacks fire while tearing down.
+    pause_page::unregister();
     s.host.unregister_key(s.key);
     s.host.unregister_ui(s.ui);
     s.host.unregister_hud(s.hud);
@@ -315,6 +330,7 @@ pub unsafe extern "C" fn vise_plugin_shutdown(host: *const ViseHostApiV1) {
     if let Some(handle) = s.bg_thread.take() {
         let _ = handle.join();
     }
+    config::write_pending();
 
     // 3. Tear down GPU canvas, runtime state/patches, and D3D12 vtable hooks.
     hud::shutdown();

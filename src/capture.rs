@@ -29,7 +29,22 @@ use crate::{SHOW_2D_PHONE, log, perf};
 pub const PHONE_W: u32 = 512;
 pub const PHONE_H: u32 = 1024;
 const SLOTS: usize = 6;
-const SETTLE_MS: u64 = 32; // ~2 frames for GPU to finish CopyTextureRegion
+/// Fallback settle time for a readback whose command list was never matched in
+/// `ExecuteCommandLists` (so no per-slot fence was signalled for it).
+const UNMATCHED_SETTLE_MS: u64 = 250;
+/// `SLOT_FENCE_VALUE` marker: copy recorded but its command list not yet submitted.
+const NOT_SUBMITTED: u64 = u64::MAX;
+
+/// Per-slot command list that recorded the copy and is awaiting submission (0 = none).
+static PENDING_LIST: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+/// Raw `ID3D12Fence` per slot. Fences are intentionally leaked (never released)
+/// so `execute` can signal them lock-free on any queue thread.
+static SLOT_FENCE: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+/// Fence value signalled right after the slot's command list was submitted.
+static SLOT_FENCE_VALUE: [AtomicU64; SLOTS] = [const { AtomicU64::new(NOT_SUBMITTED) }; SLOTS];
+static FENCE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
+static FENCE_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Minimum time between phone-screen captures (set from `capture_fps`).
 static CAPTURE_INTERVAL_MS: AtomicU64 = AtomicU64::new(33);
@@ -258,11 +273,39 @@ unsafe extern "system" fn execute(
         return;
     }
     let original: Ecl = unsafe { std::mem::transmute(orig_addr) };
-    unsafe { original(this, count, lists) }
+    unsafe { original(this, count, lists) };
+
+    // Signal the per-slot fence of any readback copy that was just submitted, so
+    // `poll_into` maps the buffer only after the GPU really finished the copy.
+    if !lists.is_null() && count > 0 && PENDING_LIST.iter().any(|p| p.load(Ordering::Acquire) != 0) {
+        let submitted = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        for i in 0..SLOTS {
+            let p = PENDING_LIST[i].load(Ordering::Acquire);
+            if p == 0 || !submitted.iter().any(|&l| l as usize == p) {
+                continue;
+            }
+            if PENDING_LIST[i]
+                .compare_exchange(p, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+            let fence_ptr = SLOT_FENCE[i].load(Ordering::Acquire) as *mut core::ffi::c_void;
+            let queue = unsafe { ID3D12CommandQueue::from_raw_borrowed(&this) };
+            let fence = unsafe { ID3D12Fence::from_raw_borrowed(&fence_ptr) };
+            if let (Some(q), Some(f)) = (queue, fence) {
+                let v = FENCE_COUNTER.fetch_add(1, Ordering::AcqRel) + 1;
+                if unsafe { q.Signal(f, v) }.is_ok() {
+                    SLOT_FENCE_VALUE[i].store(v, Ordering::Release);
+                }
+            }
+        }
+    }
 }
 
 struct ReadbackSlot {
     buffer: ID3D12Resource,
+    _fence: ID3D12Fence,
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     written_ms: u64,
     seq: u64,
@@ -282,6 +325,19 @@ static RING: Mutex<RingState> = Mutex::new(RingState {
     device: 0,
     slots: Vec::new(),
 });
+
+/// Drops the ring *without* releasing its readback buffers and fences: a command
+/// list recorded by `record_readback` may still be queued or executing on the GPU,
+/// and releasing a resource it writes to can remove the D3D12 device. Leaks
+/// ~12 MB per retirement (device change or plugin reload only).
+fn retire_slots(ring: &mut RingState) {
+    for i in 0..SLOTS {
+        PENDING_LIST[i].store(0, Ordering::Release);
+        SLOT_FENCE_VALUE[i].store(NOT_SUBMITTED, Ordering::Release);
+    }
+    std::mem::forget(std::mem::take(&mut ring.slots));
+    ring.device = 0;
+}
 
 pub fn install() -> Result<(), String> {
     let _guard = LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -388,8 +444,7 @@ pub fn uninstall() {
     }
 
     if let Ok(mut ring) = RING.lock() {
-        ring.slots.clear();
-        ring.device = 0;
+        retire_slots(&mut ring);
     }
 
     if !all_restored || IN_HOOK_COUNT.load(Ordering::Acquire) > 0 {
@@ -577,7 +632,7 @@ unsafe fn record_readback(
     if ring.slots.is_empty() || ring.device != dev_ptr {
         if !ring.slots.is_empty() {
             log::info("capture: D3D12 device changed; reallocating readback ring");
-            ring.slots.clear();
+            retire_slots(&mut ring);
         }
         let desc = unsafe { texture.GetDesc() };
         let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
@@ -623,17 +678,26 @@ unsafe fn record_readback(
             }
             .is_err()
             {
-                ring.slots.clear();
-                ring.device = 0;
+                retire_slots(&mut ring);
                 return;
             }
             let Some(buffer) = buffer else {
-                ring.slots.clear();
-                ring.device = 0;
+                retire_slots(&mut ring);
                 return;
             };
+            let fence: ID3D12Fence = match unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) } {
+                Ok(f) => f,
+                Err(e) => {
+                    log::warn(&format!("capture: CreateFence failed: {e}"));
+                    retire_slots(&mut ring);
+                    return;
+                }
+            };
+            let i = ring.slots.len();
+            SLOT_FENCE[i].store(fence.as_raw() as usize, Ordering::Release);
             ring.slots.push(ReadbackSlot {
                 buffer,
+                _fence: fence,
                 footprint,
                 written_ms: 0,
                 seq: 0,
@@ -679,11 +743,12 @@ unsafe fn record_readback(
         Subresources: range,
         Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
     };
+    // Hand the texture back with the game's own post-barrier sync/access/layout.
     let mut back = D3D12_TEXTURE_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC_COPY,
-        SyncAfter: sb,
+        SyncAfter: sync_after,
         AccessBefore: D3D12_BARRIER_ACCESS_COPY_SOURCE,
-        AccessAfter: ab,
+        AccessAfter: access_after,
         LayoutBefore: D3D12_BARRIER_LAYOUT_COPY_SOURCE,
         LayoutAfter: layout_after,
         pResource: std::mem::ManuallyDrop::new(Some(texture.clone())),
@@ -715,6 +780,9 @@ unsafe fn record_readback(
         std::mem::ManuallyDrop::drop(&mut dest.pResource);
         std::mem::ManuallyDrop::drop(&mut src.pResource);
     }
+
+    SLOT_FENCE_VALUE[idx].store(NOT_SUBMITTED, Ordering::Release);
+    PENDING_LIST[idx].store(list as usize, Ordering::Release);
 
     let seq = CAPTURES.fetch_add(1, Ordering::Relaxed) + 1;
     slot.written_ms = now_ms();
@@ -757,6 +825,25 @@ fn is_blank(rgba: &[u8], w: usize, h: usize) -> bool {
     true
 }
 
+/// A readback slot is ready once the fence signalled after its command list was
+/// submitted has completed. If its list was never seen in `ExecuteCommandLists`
+/// (no fence value), fall back to a conservative wall-clock settle.
+fn slot_ready(i: usize, s: &ReadbackSlot, now: u64) -> bool {
+    let v = SLOT_FENCE_VALUE[i].load(Ordering::Acquire);
+    if v != NOT_SUBMITTED {
+        let done = unsafe { s._fence.GetCompletedValue() } >= v;
+        if done && !FENCE_LOGGED.swap(true, Ordering::Relaxed) {
+            log::info("capture: readback completion tracked by GPU fence");
+        }
+        return done;
+    }
+    let fallback = now >= s.written_ms + UNMATCHED_SETTLE_MS;
+    if fallback && !FALLBACK_LOGGED.swap(true, Ordering::Relaxed) {
+        log::warn("capture: readback list never matched a submission; using time-based settle");
+    }
+    fallback
+}
+
 /// Polls settled readback buffers and copies a newer frame into `out` (reusing
 /// its allocation). Non-blocking (`try_lock`) so the DX12 Present thread never
 /// stalls on readback allocation. Returns the new frame generation when updated.
@@ -771,11 +858,8 @@ pub fn poll_into(out: &mut Vec<u8>) -> Option<u64> {
             .slots
             .iter()
             .enumerate()
-            .filter(|(_, s)| {
-                !s.read
-                    && s.session == session
-                    && s.written_ms != 0
-                    && now >= s.written_ms + SETTLE_MS
+            .filter(|(i, s)| {
+                !s.read && s.session == session && s.written_ms != 0 && slot_ready(*i, s, now)
             })
             .max_by_key(|(_, s)| s.seq)
             .map(|(i, _)| i);
@@ -799,7 +883,9 @@ pub fn poll_into(out: &mut Vec<u8>) -> Option<u64> {
                 if out.len() != total {
                     out.resize(total, 0);
                 }
-                let src = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), pitch * h) };
+                // The buffer ends right after the last row's bytes (no trailing pitch pad).
+                let src_len = pitch * h.saturating_sub(1) + row_bytes;
+                let src = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), src_len) };
                 if pitch == row_bytes {
                     out.copy_from_slice(&src[..total]);
                 } else {

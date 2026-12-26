@@ -1,6 +1,6 @@
 [package]
 name = "phone2d"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 description = "GTA V-style 2D 3rd-person phone HUD and 3rd-person camera keeper for GTA VI (native VISE .asi plugin)"
 

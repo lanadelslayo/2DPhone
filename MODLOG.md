@@ -153,8 +153,26 @@ GTA VI 1.0.2.1 on LarpMoreBetter (VODKA until 2026-12-24; any launcher that runs
 - After `larp-launcher.exe --play`, F6 may be needed once before the mouse turns the camera. Backspace opens the "MFG Unlocker". `um win record` takes the focus, so key presses are lost for about 2 s.
 - The game autosaves about once a minute, and cars spawned for a test set off random events. Copy `data\<id>\saves` first and put it back afterwards.
 
+## 2026-12-26 — v0.6.1: the 2D phone no longer pops up in bed
+- **Target:** `G:\Games\Larp More Better\bin\plugins\Phone2D.asi` v0.6.1, first build 419,840 bytes, SHA-256 `0526C0AB689C8DF7E344ED00124E38EBED8B738AE1F3CCB323C34E49884A9E46`; replaced the same day by the build in the next section. **Backup:** `backup\Phone2D-v0.6.0.asi` (`448D6081…0998`).
+- **Symptom (user):** in bed the character holds a phone and the 2D phone came up by itself, before the player opened it.
+- **Cause:** v0.6.0's vehicle fix. `phone_now` took VISE's `phone_is_open` (the home screen is loaded) as open whenever the handset state was -1. In bed the game loads the home screen for the phone the character holds.
+- **What the log shows (session of 2026-12-25/26):** while the character only holds it, state -1 and `_IS_PED_MOBILE_PHONE_ACTIVE` false throughout (41.5, 13.5, 17.7 s and so on). Opened by the player in bed: state 9, still not active. Closed again in bed: back to -1 with the home screen still loaded (2.8, 118.3 s). In a vehicle or on foot `active` is true as the phone comes out.
+- **Fix:** `runtime.rs` `phone_now`: with state 0 or -1, a loaded home screen counts only once the game has called the phone active since it came out (`Phone::Open { active }`). State 9 opens it as before.
+- **Verification:** `cargo test`: 23 passed, 1 ignored (new: `in_bed_it_opens_only_when_the_player_opens_it`, `a_call_keeps_it_open`, both from logged readings). 0 warnings. All 161 logged changes of that session replayed through both rules: the only differences are the eight spells of just holding the phone, and the single tick (about 30 ms) **In game:** the user confirmed on 2026-12-26 that the 2D phone stays hidden in bed until it is opened. No log of that session was kept.
+
+## 2026-12-26 — v0.6.1, second build: VISE 1.0.1 loses sight of the open phone
+- **Target:** `G:\Games\Larp More Better\bin\plugins\Phone2D.asi` v0.6.1 (not released yet, so the same number), 420,352 bytes, SHA-256 `3E0DA6521F8FE5F596FBAC01A0705EFD407CA64090A37F25991AE60023750E0F`. **Backup:** `backup\Phone2D-v0.6.1-first-build.asi` (`0526C0AB…9E46`).
+- **Symptom:** none seen by a player. On VISE 1.0.1 `phone_is_open` went false while the phone was out in 2 of 7 openings in the car, and later in 3 of 6. In a vehicle, when the handset state has dropped to -1, that signal is all that keeps the 2D phone up, so it would have vanished as before v0.6.0.
+- **Likely cause:** VISE's unregister hook now accepts any object of the home screen's class (`src/MODLOG.md`, VISE 1.0.1). Read from the source, not traced live.
+- **Fix:** `runtime.rs` `home_now`: if the home screen goes while the phone is out, and the game hasn't called the phone active for 500 ms (every close is marked by active or state 5), `PED::IS_PED_RUNNING_MOBILE_PHONE_TASK` (`0x7D0DA88AD501AD08`) decides. Only asked with state 0 or -1. Logged once per opening ("VISE lost sight of its home screen").
+- **Verification:** `cargo test`: 26 passed, 1 ignored (new: `in_a_car_it_stays_open_when_vise_loses_sight_of_it`, `a_normal_close_is_not_doubted`, `a_phone_only_held_is_not_doubted_either`). 0 warnings. In game on VISE 1.0.1: about 20 openings in the car and on foot, the 2D phone came and went with each, 0 warnings. **The new path itself didn't run in game:** the state stayed 9 in every one of them, so it rests on the tests. There is no bed session in this build's log; `home_now` can't act there, as it needs a phone the game has called active.
+- **Released** as v0.6.1: the installed file itself. A rebuild of the committed source differs from it only in the PE time stamp and the debug ID (24 bytes).
+- **Screenshots** for the release page: `screenshots\` (8 JPG, 3839x2159; originals in `screenshots\png\`), taken with this build. Not committed.
+
 ## Pending
-- Nothing is waiting. Worth a look when it comes up: the phone in a moving car, on a bike and in a boat.
+- Nothing is waiting.
+- Worth a look when it comes up: the phone in a moving car, on a bike and in a boat.
 
 ## Open questions
 - Story phone states seen so far: 15 and 4 (the player's own phone is state 9). If the story phone draws to a texture that isn't 512x1024, `capture: session barrier` lines will show it. Then the capture could mirror it.

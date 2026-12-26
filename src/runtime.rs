@@ -24,6 +24,7 @@ use crate::{SHOW_2D_PHONE, USER_ENABLED, capture, hud, log, patch, perf};
 // Verified GTA VI 1.0.2.1 native hashes from VISE's natives.1.0.2.1.json
 const PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
 const IS_PED_MOBILE_PHONE_ACTIVE: u64 = 0x7030_AF24_5D52_AA90;
+const IS_PED_RUNNING_MOBILE_PHONE_TASK: u64 = 0x7D0D_A88A_D501_AD08;
 const IS_CELL_CAM_ACTIVE_FOR_PED: u64 = 0xE2EB_7E2E_B1B8_BA6C;
 const GET_MOBILE_PHONE_STATE_FOR_PED: u64 = 0xA056_7FFC_02A3_0D36;
 const IS_FIRST_PERSON_CAMERA_ACTIVE: u64 = 0xE391_F2AC_5DB3_E2CB;
@@ -81,6 +82,9 @@ struct TickState {
     fp_raw_last: bool,
     fp_raw_since: Instant,
     closed_since: Option<Instant>,
+    /// When the game last called the phone active.
+    last_active: Option<Instant>,
+    home_doubt_logged: bool,
     session_handed_back: bool,
     patch_on_since: Option<Instant>,
     prev_open: bool,
@@ -131,25 +135,51 @@ const STATE_PUTTING_AWAY: i32 = 5;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Phone {
     Closed,
-    Open,
+    Open {
+        /// Whether the game has called it active since it came out.
+        active: bool,
+    },
     /// Going away, though its home screen may still be there for a moment.
     PuttingAway,
 }
 
 /// What the phone is doing. In a vehicle the handset state can drop from 9 to -1 a tick after
 /// the phone comes out (or be 9 for too short to be seen at all), although the player goes on
-/// using it. There the phone's home screen tells (`home`, from VISE). `active` is no help for
-/// long: it ends about 1.2 s after the phone came out, and can linger after a close. It only
-/// stands in where VISE does not tell, and never opens the phone.
+/// using it. There the phone's home screen tells (`home`, from VISE), once the game has called
+/// the phone active: a character who only holds a phone, as in bed, has a home screen too, but
+/// is never active, not even after the player has used it there (state 9) and closed it again.
+/// `active` alone is no help: it ends about 1.2 s after the phone came out, and can linger
+/// after a close. It stands in where VISE does not tell, and never opens the phone by itself.
 fn phone_now(state: i32, active: bool, home: Option<bool>, was: Phone) -> Phone {
+    let been_active = active || was == Phone::Open { active: true };
     match (state, home) {
         (STATE_PUTTING_AWAY, _) => Phone::PuttingAway,
-        (1.., _) => Phone::Open,
+        (1.., _) => Phone::Open { active: been_active },
         (_, Some(true)) if was == Phone::PuttingAway => was,
-        (_, Some(true)) => Phone::Open,
-        (_, None) if was == Phone::Open && active => was,
+        (_, Some(true)) if been_active => Phone::Open { active: true },
+        (_, None) if active && matches!(was, Phone::Open { .. }) => was,
         _ => Phone::Closed,
     }
+}
+
+/// How long the game must not have called the phone active before VISE's word that the home
+/// screen is gone is doubted. Every close is marked by the game: active again, or state 5.
+const HOME_DOUBT_AFTER: Duration = Duration::from_millis(500);
+
+/// Whether the home screen is there. VISE 1.0.0 and 1.0.1 lose sight of it while the phone is
+/// out, when the game clears away the screen of an earlier opening (2 of 7 openings on
+/// 2026-12-26). So if it goes without the game having marked a close, the character's phone
+/// task decides (`on_task`); that ends about 1.5 s after the phone was put away.
+fn home_now(
+    home: Option<bool>,
+    was: Phone,
+    since_active: Option<Duration>,
+    on_task: impl FnOnce() -> bool,
+) -> Option<bool> {
+    let doubtful = home == Some(false)
+        && was == Phone::Open { active: true }
+        && since_active.is_some_and(|t| t >= HOME_DOUBT_AFTER);
+    if doubtful && on_task() { Some(true) } else { home }
 }
 
 static STATE: OnceLock<Mutex<Option<TickState>>> = OnceLock::new();
@@ -175,6 +205,8 @@ pub fn init(host: HostPtr) {
         fp_raw_last: false,
         fp_raw_since: now,
         closed_since: Some(now),
+        last_active: None,
+        home_doubt_logged: false,
         session_handed_back: false,
         patch_on_since: None,
         prev_open: false,
@@ -338,9 +370,27 @@ pub unsafe extern "C" fn on_tick(_user: *mut std::ffi::c_void, _dt_seconds: f64)
             .invoke_native(GET_MOBILE_PHONE_STATE_FOR_PED, &ped)
             .map_or(u64::MAX, |r| r[0]);
         let state_i32 = phone_state as i32;
-        let phone_home = phone_home_open();
+        let tick = Instant::now();
+        if phone_active {
+            st.last_active = Some(tick);
+        }
+        let mut phone_home = phone_home_open();
+        // Only looked at where `phone_now` goes by the home screen.
+        if state_i32 <= 0 {
+            let since_active = st.last_active.map(|t| tick.duration_since(t));
+            let told = phone_home;
+            phone_home = home_now(told, st.phone, since_active, || {
+                st.host
+                    .invoke_native(IS_PED_RUNNING_MOBILE_PHONE_TASK, &ped)
+                    .is_some_and(|r| r[0] & 0xFF != 0)
+            });
+            if phone_home != told && !st.home_doubt_logged {
+                st.home_doubt_logged = true;
+                log::info("phone: VISE lost sight of its home screen while it is out; going by the game's phone task");
+            }
+        }
         st.phone = phone_now(state_i32, phone_active, phone_home, st.phone);
-        let phone_open = st.phone == Phone::Open;
+        let phone_open = matches!(st.phone, Phone::Open { .. });
 
         // CellCam / Camera app states are {2, 3, 13, 14} in addition to IS_CELL_CAM_ACTIVE_FOR_PED.
         let state_is_cell_cam = matches!(state_i32, 2 | 3 | 13 | 14);
@@ -476,6 +526,7 @@ pub unsafe extern "C" fn on_tick(_user: *mut std::ffi::c_void, _dt_seconds: f64)
             st.session_patched = true;
         }
         st.prev_open = phone_open;
+        st.home_doubt_logged &= phone_open;
 
         // Release the in-vehicle phone pitch hold once the phone is put away. Clearing the
         // hold flags in place keeps the player's own pitch (no snap); the levelling native
@@ -561,6 +612,7 @@ pub unsafe extern "C" fn on_tick(_user: *mut std::ffi::c_void, _dt_seconds: f64)
             capture::clear_latest();
             st.prev_open = false;
             st.phone = Phone::Closed;
+            st.last_active = None;
             st.last_phone_open = false;
             st.last_state = u64::MAX;
         }
@@ -575,7 +627,9 @@ pub unsafe extern "C" fn on_tick(_user: *mut std::ffi::c_void, _dt_seconds: f64)
 
 #[cfg(test)]
 mod tests {
-    use super::{Phone, phone_now};
+    use std::time::Duration;
+
+    use super::{Phone, home_now, phone_now};
 
     /// Runs a series of (state, active, home) readings through, as the ticks do.
     fn run(readings: &[(i32, bool, Option<bool>)]) -> Vec<bool> {
@@ -584,7 +638,7 @@ mod tests {
             .iter()
             .map(|&(state, active, home)| {
                 phone = phone_now(state, active, home, phone);
-                phone == Phone::Open
+                matches!(phone, Phone::Open { .. })
             })
             .collect()
     }
@@ -611,6 +665,85 @@ mod tests {
     #[test]
     fn it_opens_although_no_tick_saw_state_nine() {
         assert_eq!(run(&[(-1, false, GONE), (-1, true, HOME), (-1, false, HOME), (-1, false, GONE)]), [false, true, true, false]);
+    }
+
+    #[test]
+    fn in_bed_it_opens_only_when_the_player_opens_it() {
+        // As logged on 2026-12-26 from 43379.049 s: lying down, opened (9), closed, up again.
+        assert_eq!(
+            run(&[
+                (-1, false, GONE), (-1, false, HOME), (-1, false, HOME), (-1, false, GONE),
+                (9, false, HOME), (9, false, HOME), (-1, false, HOME), (-1, false, HOME), (-1, false, GONE),
+            ]),
+            [false, false, false, false, true, true, false, false, false]
+        );
+    }
+
+    /// As `run`, with what VISE says of the home screen checked first, one tick every 100 ms.
+    /// Each reading: state, active, home, and whether the character is on the phone task.
+    fn run_checked(readings: &[(i32, bool, bool, bool)]) -> Vec<bool> {
+        let (mut phone, mut last_active) = (Phone::Closed, None);
+        let mut opens = Vec::new();
+        for (i, &(state, active, home, task)) in readings.iter().enumerate() {
+            let now = Duration::from_millis(100 * i as u64);
+            if active {
+                last_active = Some(now);
+            }
+            let home = home_now(Some(home), phone, last_active.map(|t| now - t), || task);
+            phone = phone_now(state, active, home, phone);
+            opens.push(matches!(phone, Phone::Open { .. }));
+        }
+        opens
+    }
+
+    #[test]
+    fn in_a_car_it_stays_open_when_vise_loses_sight_of_it() {
+        // VISE 1.0.1: out, state gone after a tick, no longer active, home screen lost.
+        let mut readings = vec![(9, true, true, true), (-1, true, true, true)];
+        readings.extend([(-1, false, true, true); 6]);
+        readings.extend([(-1, false, false, true); 5]);
+        assert!(run_checked(&readings).iter().all(|&open| open));
+        // Put away: active for a tick. Gone at once, though the task goes on for a while.
+        readings.extend([(-1, true, false, true), (-1, false, false, true), (-1, false, false, true)]);
+        assert_eq!(run_checked(&readings)[13..], [false, false, false]);
+        // Should no tick see that, it goes with the task.
+        readings.truncate(13);
+        readings.extend([(-1, false, false, true), (-1, false, false, false), (-1, false, false, false)]);
+        assert_eq!(run_checked(&readings)[13..], [true, false, false]);
+    }
+
+    #[test]
+    fn a_normal_close_is_not_doubted() {
+        let mut out = vec![(9, true, true, true)];
+        out.extend([(9, false, true, true); 8]);
+        // With and without state 5, as logged on 2026-12-26.
+        for put_away in [[(5, true, true, true), (-1, false, false, true)], [(-1, true, true, true), (-1, false, false, true)]] {
+            let mut readings = out.clone();
+            readings.extend(put_away);
+            readings.extend([(-1, false, false, true); 12]);
+            assert!(run_checked(&readings)[10..].iter().all(|&open| !open), "{put_away:?}");
+        }
+    }
+
+    #[test]
+    fn a_phone_only_held_is_not_doubted_either() {
+        let mut readings = vec![(-1, false, true, true); 4];
+        readings.extend([(-1, false, false, true); 10]);
+        assert!(run_checked(&readings).iter().all(|&open| !open));
+    }
+
+    #[test]
+    fn a_call_keeps_it_open() {
+        // As logged on 2026-12-26 at 7833.048 s: opened, called someone, hung up.
+        assert_eq!(
+            run(&[
+                (-1, false, HOME), (9, true, HOME), (9, false, HOME), (0, false, HOME), (4, true, HOME),
+                (4, false, HOME), (-1, true, HOME), (-1, false, GONE),
+            ]),
+            [false, true, true, true, true, true, true, false]
+        );
+        // And at 8079.910 s: someone calls.
+        assert_eq!(run(&[(0, true, GONE), (0, true, HOME), (4, true, HOME), (5, true, HOME)]), [false, true, true, false]);
     }
 
     #[test]

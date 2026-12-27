@@ -11,7 +11,7 @@
 //!   phone apps align directly onto the 2D phone screen.
 //! - Shows native GTA VI HUD toast notifications on toggle (`F6` by default, `End` on LarpMoreBetter).
 
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -297,9 +297,36 @@ fn sync_gameui_phone_rect(st: &mut TickState) {
     }
 }
 
+/// When the last script tick ran (0 = none yet), and the overlay's frames since.
+static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
+static FRAMES_SINCE_TICK: AtomicU32 = AtomicU32::new(0);
+
+/// No script tick for a while, with the picture still moving: the game's scripts are paused (map,
+/// settings, Photo Studio). Backs up `patch::pause_menu_open` for screens it does not cover.
+/// Asked once for each of the overlay's frames.
+pub fn ticks_stopped() -> bool {
+    let frames = FRAMES_SINCE_TICK.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+    let last = LAST_TICK_MS.load(Ordering::Acquire);
+    last != 0 && stopped(frames, capture::now_ms().saturating_sub(last))
+}
+
+/// As a script tick does, for the overlay's test.
+#[cfg(test)]
+pub fn test_tick() {
+    LAST_TICK_MS.store(capture::now_ms(), Ordering::Release);
+    FRAMES_SINCE_TICK.store(0, Ordering::Release);
+}
+
+/// Counted in frames as well: right after a stutter the last tick is long ago too.
+fn stopped(frames: u32, ms: u64) -> bool {
+    frames >= 15 && ms >= 500
+}
+
 /// Per-frame script tick registered via `host->register_tick`.
 pub unsafe extern "C" fn on_tick(_user: *mut std::ffi::c_void, _dt_seconds: f64) {
     let tick_start = Instant::now();
+    LAST_TICK_MS.store(capture::now_ms(), Ordering::Release);
+    FRAMES_SINCE_TICK.store(0, Ordering::Release);
     let Ok(mut guard) = state_slot().try_lock() else {
         return;
     };
@@ -629,7 +656,15 @@ pub unsafe extern "C" fn on_tick(_user: *mut std::ffi::c_void, _dt_seconds: f64)
 mod tests {
     use std::time::Duration;
 
-    use super::{Phone, home_now, phone_now};
+    use super::{Phone, home_now, phone_now, stopped};
+
+    #[test]
+    fn a_stutter_is_not_a_pause() {
+        assert!(!stopped(1, 1228), "the first frame after a long stutter");
+        assert!(!stopped(60, 400), "a tick skipped at a high frame rate");
+        assert!(stopped(15, 750), "paused at 20 fps");
+        assert!(stopped(60, 500), "paused at 120 fps");
+    }
 
     /// Runs a series of (state, active, home) readings through, as the ticks do.
     fn run(readings: &[(i32, bool, Option<bool>)]) -> Vec<bool> {

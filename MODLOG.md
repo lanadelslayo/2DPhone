@@ -170,8 +170,41 @@ GTA VI 1.0.2.1 on LarpMoreBetter (VODKA until 2026-12-24; any launcher that runs
 - **Released** as v0.6.1: the installed file itself. A rebuild of the committed source differs from it only in the PE time stamp and the debug ID (24 bytes).
 - **Screenshots** for the release page: `screenshots\` (8 JPG, 3839x2159; originals in `screenshots\png\`), taken with this build. Not committed.
 
+## 2026-12-27 — v0.6.2: the 2D phone shows VISE phone apps
+- **Target:** `G:\Games\Vodka Continued\plugins\Phone2D.asi` v0.6.2, 422,912 bytes, SHA-256 `E8785818A9799347C53164641329576E93514458F01A29F2A28D42A392BAE39D`. **Backup:** `backup\Phone2D-v0.6.1.asi` (`3E0DA652…0E0F`). Not installed in Larp More Better. Not committed.
+- **Symptom (user, video):** choosing the vise-apps folder left the 2D phone on the home screen, as if frozen, until the phone was put away.
+- **Cause:** the folder, Shrike and Discord RPC put a render target of their own (690x1206, format 28) on the phone. `capture.rs` copied only the game's 512x1024 screen, which stays as it was underneath.
+- **Fix:** `capture.rs` `Screen::{Home, App}`: both sizes are copied, each at `capture_fps`. The game's own is left out while an app's was drawn in the last 200 ms (`copy_now`). The readback buffers hold either (`SLOT_BYTES`), with the layout kept per copy. `hud.rs`: one canvas and one corner mask per screen.
+- **VISE's limit:** a canvas is at most 1024 pixels a side (`kMaxLiveCanvasDim`), so an app's picture is squeezed to 690x1024 while it is copied (`squeeze_rows`).
+- **Cost:** the Barrier hook no longer stops at the time limit, as an app's target could then be missed every time. While the 2D phone is up it checks each texture barrier that leaves a writable layout. Watch `perf_log` if the frame rate drops with the phone out.
+- **Verification:** `cargo test`: 32 passed, 1 ignored (6 new). 0 warnings. **Not yet checked in game**; the log should say `capture: the phone shows App (690x1206)`.
+
+## 2026-12-27 — v0.6.3: the 2D phone flashed between the folder and the home screen
+- **Target:** `G:\Games\Vodka Continued\plugins\Phone2D.asi` v0.6.3, 424,448 bytes, SHA-256 `45F841643AE1654706D92FC4FAAB726F3FA8EEE91DC1DCCB26CBA5B94C7F2FC4`. **Backup:** `backup\Phone2D-v0.6.2.asi` (`E8785818…AE39D`). Installed 2026-12-27 18:33 after the game closed; hash checked. Not committed.
+- **Symptom (user):** with the Apps folder open the 2D phone flashed between it and the home screen.
+- **Cause:** v0.6.2 took an app as gone 200 ms after its last picture. The log of 12:59 to 13:01 has the app's target drawn 70 to 264 ms apart, and home shown for 30 to 282 ms in between, so gaps reached about 0.5 to 0.7 s.
+- **Fix:** `capture.rs` `Cover`: an app is gone after 1 s without a picture and 5 of the home screen. The folder says when it leaves: Phone2D listens for `vise-phone-folder:open` (sent by vise-apps) and `vise-phone-folder:closed` (added in `PhoneBridge\vise-apps-fix`), then ignores app pictures for 400 ms. Shrike and Discord RPC say nothing, so after them the home screen can take about a second.
+- **Is 1 s enough:** the whole v0.6.2 session (until 18:33) has 52 switches, 22 of them home to app. Home was up 28 to 282 ms in 21 of those, so the gaps between two app pictures were about 230 to 480 ms. The other one (3.9 s) was a real change.
+- **For the next look:** the log says `capture: phone apps were drawn at most N ms apart` when the phone is put away.
+- **Verification:** `cargo test`: 35 passed, 1 ignored (gaps up to 700 ms, a stalled game, an app that just stops, the folder leaving). 0 warnings.
+- **In game (2026-12-27, third person, the user playing):** no more flashing, and PandaMart and Pandakea open. In `Phone2D.log` (880 to 908 s) the phone went from app to home four times, one for each app chosen in the folder (PandaMart, Pandakea, RIP Advisor, Discord RPC), and never otherwise.
+- **Thin margin:** the log has `phone apps were drawn at most 1228 ms apart`, more than the 0.5 s estimated above and more than `APP_GONE_MS` (1000). The folder stayed up only because the home screen had not been drawn 5 times in that gap. If the flashing comes back, raise `APP_GONE_MS`; the cost is a later home screen after Shrike and Discord RPC.
+
+## 2026-12-27 — v0.6.4: app colours, hidden while paused, more margin against flashing
+- **Target:** `G:\Games\Vodka Continued\plugins\Phone2D.asi` v0.6.4, 433,152 bytes, SHA-256 `8D9C32F731BF3DF46642C9051ABE7FF19CCE8EAE2F1E4ADFAFE31462D1D17D7B`. **Backup:** `backup\Phone2D-v0.6.3.asi` (`45F84164…2FC4`). Installed 2026-12-27 20:11 after the game closed; hash checked. **Released** as v0.6.4 the same day: the installed file itself. v0.6.2 and v0.6.3 were not released.
+- **From kunaiss's pull request** (https://github.com/lanadelslayo/2DPhone/pull/1, based on v0.5.0): the ideas, written anew for this code. Credited in the README and as co-author of the commit; the pull request is answered and closed. Its GPU marker is not needed: the fences of v0.6.0 do that.
+- **Colours:** an app's render target holds linear light, so its pictures came out far too dark. `capture.rs` `app_picture` turns them into sRGB (`srgb_table`) while it squeezes them. **Checked against the video of 12:48**, which has the home screen on the real phone and on the 2D phone: by that comparison the folder's panel, about (92, 82, 78) on the real phone, belongs at about 112 on the 2D phone. The script asks for about (49, 53, 64); corrected that is (122, 126, 137).
+- **Cost, on the overlay's thread:** 0.7 to 1.2 ms for a changed picture that is mostly flat, 2.2 to 3.5 ms for one full of detail (measured with the game running). A picture like the one before is left out (`RingState::last_app`).
+- **Paused:** script ticks stop in the pause menu, so `SHOW_2D_PHONE` stayed on. `hud.rs` hides the phone while `patch::pause_menu_open` (VISE's own check: slot `0x0999ABD8`, `PauseMenu` `0x01C46AD2`, state +0x3A) or `runtime::ticks_stopped` (500 ms and 15 overlay frames without a tick, so a stutter does not count). The preview beside our pause menu page stays. Read with `ReadProcessMemory`, not `try_read`: that uses `VirtualQuery`, and this runs every frame.
+- **Flashing:** an app is gone after 1500 ms and 8 home screens without a picture (was 1000 and 5). Logged in third person, home is drawn 40 to 908 ms apart and an app went 1228 ms without one. The cost: after Shrike or Discord RPC the home screen takes about 1.5 to 3 s. The log now gives both figures when the phone is put away: `phone apps were drawn at most N ms apart, with at most M home screens in between`.
+- **Old frames:** a copy no longer goes into a buffer the GPU may still write to (`oldest_free`); there are 8 instead of 6 (27 MB). With all of them busy the frame is left out.
+- **An app that has drawn nothing yet** no longer shows black: the home screen stays until it has.
+- **Verification:** `cargo test`: 42 passed, 2 ignored. 0 warnings.
+- **In game (2026-12-27, Vodka Continued, VISE 1.1.0 with our two fixes, third person):** the user went through the colours, the pause menu, the preview and the smoothness and says all is good. `Phone2D.log` (104 to 150 s): five phone sessions with apps, no warnings. The phone went from app to home six times: that fits the five apps chosen in the folder (911 twice, PandaMart, RIP Advisor, Discord RPC) and once just before the phone was put away. Apps were drawn at most 243 ms apart, with up to 7 home screens in between, so the count alone (8) would be a thin margin.
+
 ## Pending
-- Nothing is waiting.
+- ViceGarage with v0.6.4 (kunaiss is asked to say if something is off).
+- Not looked at with v0.6.4: other launchers, VISE without our two fixes, bikes and boats.
 - Worth a look when it comes up: the phone in a moving car, on a bike and in a boat.
 
 ## Open questions

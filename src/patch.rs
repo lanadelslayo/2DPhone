@@ -15,7 +15,7 @@ use std::mem::{size_of, zeroed};
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering};
 
-use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+use windows_sys::Win32::System::Diagnostics::Debug::{FlushInstructionCache, ReadProcessMemory};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
     PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
@@ -442,6 +442,58 @@ pub fn release_gameplay_cam_pitch_hold() -> Option<bool> {
     Some(cleared)
 }
 
+/// Reads our own process's memory without trusting the address. Used every frame, so not through
+/// `VirtualQuery` as `try_read` is: that takes tens of ms in the game's large memory block.
+fn read_checked<const N: usize>(addr: usize) -> Option<[u8; N]> {
+    let mut out = [0u8; N];
+    read_into(addr, &mut out).then_some(out)
+}
+
+fn read_into(addr: usize, out: &mut [u8]) -> bool {
+    let mut got = 0usize;
+    addr >= 0x10000
+        && unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                addr as *const c_void,
+                out.as_mut_ptr().cast(),
+                out.len(),
+                &mut got,
+            )
+        } != 0
+        && got == out.len()
+}
+
+/// True while the game's pause menu is up or closing. Works on any thread; false on a build this
+/// mod does not know.
+pub fn pause_menu_open() -> bool {
+    GAME_BASE.get().is_some_and(|&base| pause_menu_open_at(base).unwrap_or(false))
+}
+
+/// Follows VISE's own check (`pause_visibility_thunk`, MIT), found for this mod by kunaiss
+/// (https://github.com/lanadelslayo/2DPhone/pull/1). The HUD screen manager's table has the pause
+/// menu under 0x01C46AD2. Its state byte is 1 in play, 2 shown, 3 closing.
+fn pause_menu_open_at(base: usize) -> Option<bool> {
+    const MANAGER: usize = 0x0999_ABD8;
+    const PAUSE_MENU: u32 = 0x01C4_6AD2;
+    let manager = usize::from_le_bytes(read_checked(base.wrapping_add(MANAGER))?);
+    let head: [u8; 10] = read_checked(manager.checked_add(0x20)?)?;
+    let entries = usize::from_le_bytes(head[..8].try_into().ok()?);
+    let count = usize::from(u16::from_le_bytes([head[8], head[9]]));
+    // 29 in 1.0.2.1; more than this is not that table.
+    let mut table = [0u8; 128 * 0x10];
+    let table = table.get_mut(..count * 0x10)?;
+    if !read_into(entries, table) {
+        return None;
+    }
+    let entry = table.chunks_exact(0x10).find(|e| e[..4] == PAUSE_MENU.to_le_bytes())?;
+    let menu = usize::from_le_bytes(entry[8..16].try_into().ok()?);
+    // +0x34 visibility bits, +0x38 hidden, +0x3A state
+    let m: [u8; 7] = read_checked(menu.checked_add(0x34)?)?;
+    let shown = m[4..6] == [0, 0] && (m[0] & 2 != 0 || m[0] & 1 == 0);
+    Some(m[6] == 3 || (m[6] == 2 && shown))
+}
+
 /// Read-only diagnostic summary of `camManager` (`ms_DominantDirector`, `ms_RenderedCamera`)
 /// and `camGameplayDirector` for logging camera state transitions in `Phone2D.log`.
 pub fn debug_camera_summary() -> String {
@@ -489,4 +541,47 @@ pub fn debug_camera_summary() -> String {
     format!(
         "dom_vtbl={dom_vtbl_rva:#x}(gp={is_gp_dom}) ren={ren_vtbl:#x}/{ren_hash:#010x} gp={gp_vtbl:#x}/{gp_hash:#010x} fp=[{fp_ctx},{use_fp},{fp_act},{fp_act2}]"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pause_menu_is_known_by_its_state() {
+        // The structures the check follows, as in the game, with the image reduced to one pointer.
+        let mut menu = [0u8; 0x40];
+        let mut table = [0u8; 3 * 0x10];
+        let mut manager = [0u8; 0x30];
+        table[0x10..0x14].copy_from_slice(&0x01C4_6AD2u32.to_le_bytes());
+        table[0x18..0x20].copy_from_slice(&(menu.as_ptr() as usize).to_le_bytes());
+        manager[0x20..0x28].copy_from_slice(&(table.as_ptr() as usize).to_le_bytes());
+        manager[0x28..0x2A].copy_from_slice(&3u16.to_le_bytes());
+        let image = manager.as_ptr() as usize;
+        let base = (&raw const image as usize).wrapping_sub(0x0999_ABD8);
+
+        // (visibility bits, hidden, state) and whether it is up
+        for (bits, hidden, state, open) in [
+            (0u8, 0u8, 0u8, false),
+            (0, 0, 1, false),
+            (0, 0, 2, true),
+            (1, 0, 2, false),
+            (3, 0, 2, true),
+            (0, 1, 2, false),
+            (0, 0, 3, true),
+        ] {
+            (menu[0x34], menu[0x38], menu[0x3A]) = (bits, hidden, state);
+            std::hint::black_box((&menu, &table, &manager, &image));
+            assert_eq!(pause_menu_open_at(base), Some(open), "{bits} {hidden} {state}");
+        }
+
+        // Bad pointers and sizes are refused, not followed.
+        table[0x18..0x20].copy_from_slice(&0x7FFF_0000_0000usize.to_le_bytes());
+        std::hint::black_box(&table);
+        assert_eq!(pause_menu_open_at(base), None);
+        manager[0x28..0x2A].copy_from_slice(&u16::MAX.to_le_bytes());
+        std::hint::black_box(&manager);
+        assert_eq!(pause_menu_open_at(base), None);
+        assert!(!pause_menu_open(), "no game, no pause menu");
+    }
 }

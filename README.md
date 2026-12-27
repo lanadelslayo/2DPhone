@@ -14,6 +14,8 @@ Stops the game from forcing you into first person (with a fade-to-black) wheneve
 - **Native VISE GameUI Integration** — syncs `vise.gameui.phone.screen_rect` to the 2D phone while open (so VISE Luau phone apps align onto the 2D phone screen) and displays native GTA VI HUD toast notifications on toggle.
 - **Native 3rd-person camera & controls** — keeps GTA VI's own 3rd-person camera and movement while the phone is out (no scripted-camera hacks, no fade-to-black), on foot and in vehicles.
 - **Camera app & 1st-person aware** — still lets the Camera app (CellCam) use 1st person, stays out of the way when you open the phone while already in 1st person (including Kerosene First Person), and hands back to 1st person if you switch views with the phone out.
+- **VISE phone apps** — apps that put a 690×1206 screen of their own on the phone (the VISE Apps folder, Shrike, Discord RPC, ViceGarage) show on the 2D phone too, in the colours the phone shows them in.
+- **Hidden while paused** — the 2D phone goes while the pause menu is up and is back as it was afterwards.
 - **Story-phone safe** — waits for a real (non-black) phone frame before sliding up, so scripted character phone moments never pop up a blank screen.
 - **Live config hot-reload & toggle** — edit `Phone2D.ini` (polled off the script thread) or use the `Insert` overlay UI for instant updates; press `F6` (`End` on LarpMoreBetter, where F6 lets go of the mouse; configurable by key name) to enable/disable and immediately restore original game bytes. Saving from the game changes only the lines that differ; your remarks stay.
 
@@ -56,6 +58,7 @@ perf_log = false            ; periodic performance counters in Phone2D.log
 - **Offline / story mode only.** Do not use with online clients.
 - **PandaMart (`phonemod-v3.1+` / `v5.2+` / `v7+`) & VISE Phone Folder:** Compatible — Phone2D captures after the original D3D12 `Barrier` call with self-wrap guards for copied command-list vtables, so PandaMart's icon and shop pages appear on the 2D phone regardless of hook order.
 - **Kerosene (`Kerosene.asi`):** Compatible — Phone2D's UI lives inside VISE's `Insert`/`F2` overlay (no conflict with Kerosene's own menu) and respects Kerosene's 1st-person toggle.
+- **The home screen takes a moment after leaving an app:** an app with its own screen doesn't say when it closes, so Phone2D waits about 1.5 to 3 seconds to be sure. After the VISE Apps folder it can be quicker, as the folder says when an app is chosen.
 - **The phone key does nothing right after closing the phone:** that is the game. It ignores the key for about 1.5 seconds, with or without Phone2D.
 - **Logs:** Check `plugins/Phone2D.log` if the overlay or patches fail to initialize. Signature verification runs before any bytes are patched; if a different game build is detected, Phone2D refuses to patch and logs the mismatch.
 
@@ -71,6 +74,7 @@ Copy-Item target\release\phone2d.dll "<folder with vise_core.dll>\plugins\Phone2
 ## Credits
 
 - **VISE / ViceHook** for the GTA VI script & native hook runtime.
+- **[kunaiss](https://github.com/kunaiss)** for app screens and their colours, hiding while paused, and never copying over a frame the GPU still writes ([#1](https://github.com/lanadelslayo/2DPhone/pull/1)).
 - Rust `windows` and `windows-sys` crates.
 - Built with AI assistance using Google Antigravity.
 

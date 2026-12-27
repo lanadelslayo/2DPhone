@@ -333,6 +333,8 @@ pub struct VisePluginInfoV1 {
 pub type ViseTickFn = unsafe extern "C" fn(*mut c_void, f64);
 pub type ViseUiFn = unsafe extern "C" fn(*mut c_void);
 pub type ViseHudFn = unsafe extern "C" fn(*mut c_void, *const ViseDrawApiV1);
+/// A host event: its name and its JSON payload, both only valid for the call.
+pub type ViseEventFn = unsafe extern "C" fn(*mut c_void, ViseStrView, ViseStrView);
 pub type ViseKeyFn = unsafe extern "C" fn(*mut c_void, u32, i32, u32);
 
 /// Something pressed in the pause menu while a plugin's page is up (`vise_pause_command_v1`).
@@ -422,8 +424,16 @@ pub struct ViseHostApiV1 {
         Option<unsafe extern "C" fn(*mut c_void, *mut ViseTargetImageInfoV1) -> i32>,
 
     // ABI 1.3
-    pub subscribe_event: *const c_void,
-    pub unsubscribe_event: *const c_void,
+    pub subscribe_event: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            ViseStrView,
+            ViseEventFn,
+            *mut c_void,
+            *mut ViseHandle,
+        ) -> i32,
+    >,
+    pub unsubscribe_event: Option<unsafe extern "C" fn(*mut c_void, ViseHandle) -> i32>,
     pub emit_event: *const c_void,
 
     // ABI 1.4
@@ -785,6 +795,34 @@ impl HostPtr {
         }
         unsafe {
             if let Some(f) = addr_of!((*self.0).unregister_key).read() {
+                let _ = f(self.ctx(), handle);
+            }
+        }
+    }
+
+    /// Calls `f_cb` on the script tick for each event of that name (ABI 1.3; asked for from 1.4,
+    /// as the HUD needs that anyway).
+    pub fn subscribe_event(self, name: &'static [u8], f_cb: ViseEventFn) -> Result<ViseHandle, i32> {
+        if !self.supports_abi_1_4() {
+            return Err(VISE_ERR_NOT_SUPPORTED);
+        }
+        let mut handle = ViseHandle::default();
+        unsafe {
+            let Some(sub) = addr_of!((*self.0).subscribe_event).read() else {
+                return Err(VISE_ERR_NOT_SUPPORTED);
+            };
+            let name = ViseStrView::from_bytes(name);
+            let rc = sub(self.ctx(), name, f_cb, std::ptr::null_mut(), &mut handle);
+            if rc == VISE_OK { Ok(handle) } else { Err(rc) }
+        }
+    }
+
+    pub fn unsubscribe_event(self, handle: ViseHandle) {
+        if !self.supports_abi_1_4() || !handle.is_valid() {
+            return;
+        }
+        unsafe {
+            if let Some(f) = addr_of!((*self.0).unsubscribe_event).read() {
                 let _ = f(self.ctx(), handle);
             }
         }

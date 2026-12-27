@@ -84,7 +84,16 @@ struct Session {
     hud: ViseHandle,
     ui: ViseHandle,
     key: ViseHandle,
+    folder: [ViseHandle; 2],
     bg_thread: Option<JoinHandle<()>>,
+}
+
+/// What the vise-apps folder says when it leaves the phone's screen: an app was chosen in it, or
+/// it was closed (the second only from the copy of its script in `PhoneBridge/vise-apps-fix`).
+const FOLDER_LEFT: [&[u8]; 2] = [b"vise-phone-folder:open", b"vise-phone-folder:closed"];
+
+unsafe extern "C" fn on_folder_left(_user: *mut c_void, _name: ViseStrView, _payload: ViseStrView) {
+    capture::folder_left();
 }
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
@@ -274,6 +283,13 @@ pub unsafe extern "C" fn vise_plugin_init(
         pause_page::register(host_ptr);
     }
 
+    let folder = FOLDER_LEFT.map(|name| {
+        host_ptr.subscribe_event(name, on_folder_left).unwrap_or_else(|rc| {
+            log::warn(&format!("VISE subscribe_event failed (status={rc})"));
+            ViseHandle::default()
+        })
+    });
+
     let bg_thread = spawn_bg_worker(hud_handle.is_valid());
 
     *slot = Some(Session {
@@ -282,6 +298,7 @@ pub unsafe extern "C" fn vise_plugin_init(
         hud: hud_handle,
         ui: ui_handle,
         key: key_handle,
+        folder,
         bg_thread,
     });
     drop(slot);
@@ -312,6 +329,9 @@ pub unsafe extern "C" fn vise_plugin_shutdown(host: *const ViseHostApiV1) {
 
     // 1. Unregister VISE callbacks first so no callbacks fire while tearing down.
     pause_page::unregister();
+    for handle in s.folder {
+        s.host.unsubscribe_event(handle);
+    }
     s.host.unregister_key(s.key);
     s.host.unregister_ui(s.ui);
     s.host.unregister_hud(s.hud);
